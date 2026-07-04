@@ -66,7 +66,7 @@ Widok z zewnątrz auta (to co widzi obserwator):
 
 ## Stack technologiczny
 
-**MVP: Pojedynczy plik `index.html` + vanilla JavaScript + Canvas**
+**MVP: Pojedynczy plik `animation_preview.html` + vanilla JavaScript + Canvas**
 - Zero zależności, zero build step, zero konfiguracji
 - Hostowany na GitHub Pages — dostępny z iPhone pod stałym linkiem
 - W przyszłości można opakować w Electron dla dostępu do Serial USB
@@ -185,7 +185,7 @@ Skalowanie jasności: scaleRgbBrightness(color, neo_0_255)
 
 ### Skala "heat" w animacjach — fixed-point od v8.0
 Od v8.0 firmware nie liczy już jasności/"heat" animacji we `float` — wszystko jest w fixed-point `uint8_t`/`uint16_t`, skala **0–255** (wcześniej `float 0.0–1.0`). Nowy plik `mustang_lut.h` dostarcza helpery zastępujące funkcje z `<math.h>`: `sinLut256()`/`sinLutSigned()` (LUT sinusa zamiast `sin()`), `isqrt16()` (całkowity pierwiastek zamiast `sqrt()`), `mul255()`, `easeOut255()`, `animPhase256()`, `animProgress255()`, `smoothFalloff255()` — powód: AVR (ATmega328P) nie ma FPU, `float` był kosztowny pod względem czasu i pamięci flash.
-**Ważne przy przenoszeniu nowych animacji firmware do wizualizatora:** `visualiser/index.html` może zostać przy `float 0–1` w JS (silnik ma FPU, wydajność nie jest problemem) — ale stałe i proporcje w nowym kodzie firmware są wyrażone w skali 0–255, więc przy portowaniu dziel przez 255, nie zakładaj tych samych magicznych liczb co w starym kodzie float (np. `0.7f` w kolumnowym wypełnieniu to teraz `178` w skali 0–255).
+**Ważne przy przenoszeniu nowych animacji firmware do wizualizatora:** `visualiser/animation_preview.html` może zostać przy `float 0–1` w JS (silnik ma FPU, wydajność nie jest problemem) — ale stałe i proporcje w nowym kodzie firmware są wyrażone w skali 0–255, więc przy portowaniu dziel przez 255, nie zakładaj tych samych magicznych liczb co w starym kodzie float (np. `0.7f` w kolumnowym wypełnieniu to teraz `178` w skali 0–255).
 
 ---
 
@@ -200,7 +200,7 @@ ThingsByPluzzLED/          ← publiczne repo na GitHubie
 │   ├── mustang_settings.h
 │   └── mustang_perceptual.h
 └── visualiser/
-    └── index.html                ← cała aplikacja (jeden plik HTML+JS)
+    └── animation_preview.html    ← cała aplikacja (jeden plik HTML+JS)
 ```
 
 ### Repo
@@ -214,7 +214,7 @@ ThingsByPluzzLED/          ← publiczne repo na GitHubie
 
 ### Workflow przy każdej zmianie
 ```bash
-git add visualiser/index.html
+git add visualiser/animation_preview.html
 git commit -m "opis zmiany"
 git push
 # GitHub Pages automatycznie aktualizuje stronę w ciągu ~1 minuty
@@ -235,7 +235,7 @@ Następnie włącz GitHub Pages w ustawieniach repo (jak wyżej).
 
 ### Architektura edytora kodu (ważne przy dalszej pracy)
 
-Animacje w `visualiser/index.html` są przechowywane jako stringi z ciałem funkcji JS (`ANIM_SOURCES_DEFAULT[]`).
+Animacje w `visualiser/animation_preview.html` są przechowywane jako stringi z ciałem funkcji JS (`ANIM_SOURCES_DEFAULT[]`).
 Sygnatura każdej funkcji: `(buf, sIdx, color, now, p)` gdzie:
 - `buf` — Uint8Array pikseli lampy
 - `sIdx` — indeks paska (0=prawa, 1=lewa)
@@ -283,7 +283,7 @@ ThingsByPluzzLED/
 │   ├── mustang_settings.h        ← struktura Settings + EEPROM defaults
 │   └── mustang_perceptual.h      ← konwersja jasności % → NeoPixel (γ=2.2)
 ├── visualiser/
-│   └── index.html                ← wizualizator (gotowy, single-file)
+│   └── animation_preview.html    ← wizualizator (gotowy, single-file)
 └── CLAUDE.md
 ```
 
