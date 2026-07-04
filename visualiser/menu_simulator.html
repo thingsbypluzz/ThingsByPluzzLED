@@ -131,6 +131,7 @@
   }
   .enc-btn:hover  { background: #252840; color: #aabbd0; }
   .enc-btn:active { background: #141620; transform: translateY(1px); box-shadow: 0 1px 2px rgba(0,0,0,.4); }
+  .enc-btn.active { background: #123a1a; border-color: #2a6040; color: #7addaa; }
 
   .enc-btn-click {
     background: #12213a;
@@ -192,6 +193,16 @@
 
   <div class="sep"></div>
 
+  <div class="device-label">Sygnały z auta (PC847)</div>
+  <div class="controls">
+    <button class="enc-btn" id="btn-lights" title="LIGHTS_ON">LIGHTS</button>
+    <button class="enc-btn" id="btn-stop"   title="STOP">STOP</button>
+    <button class="enc-btn" id="btn-left"   title="LEFT_TURN">◄ LEFT</button>
+    <button class="enc-btn" id="btn-right"  title="RIGHT_TURN">RIGHT ►</button>
+  </div>
+
+  <div class="sep"></div>
+
   <div class="controls">
     <button class="enc-btn"       id="btn-ccw"   title="Rotate left  (←)">◀ CCW</button>
     <button class="enc-btn enc-btn-click" id="btn-click" title="Press encoder (Enter)">CLICK</button>
@@ -222,8 +233,9 @@ const T_DIAG  = 5;  // MENU_DIAG_SUBMENU
 // ETYKIETY ENUM (odwzorowanie tablic z firmware)
 // =========================================================================
 const COLOR_LABELS = ['RED', 'ORANGE', 'WHITE', 'YELLOW'];
-const ANIM_LABELS  = ['DIAMOND', 'STAR', 'SCAN', 'CONT.ORG', 'CONT.ORG2', 'RADAR', 'FILLPULS', 'WIPE'];
+const ANIM_LABELS  = ['RIPPLE', 'STAR', 'SEQUENCE', 'SEQ PULSE', 'CONT.ORG', 'CONT.ORG2', 'HALF ALT', 'FILLPULS', 'WIPE'];
 const UNDERLAY_LABELS = ['OFF', 'ON'];
+const POS_ANIM_LABELS = ['ORGANIC ON', 'ORGANIC OFF', 'ZIPPER ON', 'ZIPPER OFF', 'WIPE ON', 'WIPE OFF'];
 
 // =========================================================================
 // ZMIENNE STANU (odpowiadają zmiennym globalnym z firmware)
@@ -242,9 +254,15 @@ const S = {
   turnAnimIdx:     0,
   turnAnimSpeed:   900,
   turnPosUnderlay: 1,
+  posAnimMenuIdx:  0,
 };
 
 const DEFAULTS = { ...S };  // kopia domyślnych
+
+// =========================================================================
+// SYGNAŁY WEJŚCIOWE Z AUTA (odwzorowanie vinStable[] z firmware, v7.1+)
+// =========================================================================
+const VIN = { stop: false, lights: false, left: false, right: false };
 
 // =========================================================================
 // DEFINICJA MENU (odwzorowanie configMenu[] PROGMEM z firmware)
@@ -259,10 +277,11 @@ const MENU = [
   { nav: 'TURN BRIGHTNESS',      s1: 'TURN',     s2: 'BRIGHTNESS',  t: T_INT,   mn:0,   mx:100,  k: 'brightTurn',     fn: null,    lb: null,          cnt: 0 },
   { nav: 'TURN COLOR',           s1: 'TURN',     s2: 'COLOR',       t: T_ENUM,  mn:0,   mx:0,    k: 'colorTurnIdx',   fn: null,    lb: COLOR_LABELS,  cnt: 4 },
   { nav: 'TURN UNDERLAY',        s1: 'TURN',     s2: 'UNDERLAY',    t: T_ENUM,  mn:0,   mx:0,    k: 'turnPosUnderlay',fn: null,    lb: UNDERLAY_LABELS,cnt:2 },
-  { nav: 'TURN ANIMATION',       s1: 'TURN',     s2: 'ANIMATION',   t: T_ENUM,  mn:0,   mx:0,    k: 'turnAnimIdx',    fn: null,    lb: ANIM_LABELS,   cnt: 8 },
+  { nav: 'TURN ANIMATION',       s1: 'TURN',     s2: 'ANIMATION',   t: T_ENUM,  mn:0,   mx:0,    k: 'turnAnimIdx',    fn: null,    lb: ANIM_LABELS,   cnt: 9 },
   { nav: 'TURN SPEED MS',        s1: 'TURN',     s2: 'SPEED MS',    t: T_INT,   mn:200, mx:2000, k: 'turnAnimSpeed',  fn: null,    lb: null,          cnt: 0 },
   { nav: 'POSITION BRIGHTNESS',  s1: 'POSITION', s2: 'BRIGHTNESS',  t: T_INT,   mn:0,   mx:100,  k: 'brightLights',   fn: null,    lb: null,          cnt: 0 },
   { nav: 'POSITION COLOR',       s1: 'POSITION', s2: 'COLOR',       t: T_ENUM,  mn:0,   mx:0,    k: 'colorLightsIdx', fn: null,    lb: COLOR_LABELS,  cnt: 4 },
+  { nav: 'POSITION ANIMATION',   s1: 'POSITION', s2: 'ANIMATION',   t: T_ENUM,  mn:0,   mx:0,    k: 'posAnimMenuIdx', fn: null,    lb: POS_ANIM_LABELS,cnt:6 },
   { nav: 'FLASHER TIMEOUT MS',   s1: 'FLASHER',  s2: 'TIMEOUT MS',  t: T_INT,   mn:100, mx:2000, k: 'turnTimeout',    fn: null,    lb: null,          cnt: 0 },
   { nav: 'SAVE SETTINGS',        s1: 'SAVE',     s2: 'SAVE?',       t: T_YESNO, mn:0,   mx:0,    k: null,             fn: 'save',  lb: null,          cnt: 0 },
   { nav: 'RESET DEFAULT',        s1: 'RESET',    s2: 'RESET?',      t: T_YESNO, mn:0,   mx:0,    k: null,             fn: 'reset', lb: null,          cnt: 0 },
@@ -431,8 +450,8 @@ function onRotate(dir) {
     if (item.t === T_ENUM) {
       S[item.k] = (S[item.k] + dir + item.cnt) % item.cnt;
     } else if (item.t === T_INT) {
-      // krok 10 dla turnAnimSpeed, krok 5 dla pozostałych (jak w firmware)
-      const step  = (item.k === 'turnAnimSpeed') ? 10 : 5;
+      // krok 100 dla turnAnimSpeed/turnTimeout, krok 5 dla pozostałych (v8.3, jak w firmware)
+      const step  = (item.k === 'turnAnimSpeed' || item.k === 'turnTimeout') ? 100 : 5;
       const nv    = S[item.k] + dir * step;
       if (nv >= item.mn && nv <= item.mx) S[item.k] = nv;
     }
@@ -477,17 +496,40 @@ function drawSubmenu(sub1, sub2, row3) {
   setRow(3, '');
 }
 
+// =========================================================================
+// EKRAN GŁÓWNY (poza menu) — siatka toggle-bar wejść (v7.1, odwzorowanie
+// drawInputStatusScreen()/buildInputIndicatorRow() z firmware)
+// =========================================================================
+function inputCell(active, topRow) {
+  const fill = topRow ? active : !active;
+  return '|' + (fill ? '##' : '  ') + '|';
+}
+
+function buildInputRow(topRow) {
+  const vals = [VIN.stop, VIN.lights, VIN.left, VIN.right];
+  let row = ' ';
+  for (let i = 0; i < 4; i++) {
+    if (i > 0) row += ' ';
+    row += inputCell(vals[i], topRow);
+  }
+  return row;
+}
+
+function drawInputStatusScreen() {
+  setRow(0, ' STOP POSI LEFT RIGH ');
+  setRow(1, '-'.repeat(COLS));
+  setRow(2, buildInputRow(true));
+  setRow(3, buildInputRow(false));
+}
+
 function render() {
   // --- Auto-clear SAVE ACK ---
   if (saveAckActive && Date.now() >= saveAckEndMs) saveAckActive = false;
 
-  // --- Poza menu ---
+  // --- Poza menu: siatka wejść (v7.1) ---
   if (!isInMenu) {
-    setRow(0, 'MUSTANG SYSTEM OK');
-    setRow(1, 'Czekam na sygnal...');
-    setRow(2, '');
-    setRow(3, '  [ CLICK = MENU ]');
-    setStateLine('poza menu');
+    drawInputStatusScreen();
+    setStateLine(`STOP=${VIN.stop?1:0} POSI=${VIN.lights?1:0} LEFT=${VIN.left?1:0} RIGHT=${VIN.right?1:0}  [CLICK=MENU]`);
     return;
   }
 
@@ -591,6 +633,19 @@ function setStateLine(msg) {
 document.getElementById('btn-ccw').addEventListener('click', () => onRotate(-1));
 document.getElementById('btn-cw') .addEventListener('click', () => onRotate( 1));
 document.getElementById('btn-click').addEventListener('click', onPress);
+
+function bindVinToggle(btnId, key) {
+  const btn = document.getElementById(btnId);
+  btn.addEventListener('click', () => {
+    VIN[key] = !VIN[key];
+    btn.classList.toggle('active', VIN[key]);
+    if (!isInMenu) render();
+  });
+}
+bindVinToggle('btn-lights', 'lights');
+bindVinToggle('btn-stop',   'stop');
+bindVinToggle('btn-left',   'left');
+bindVinToggle('btn-right',  'right');
 
 document.addEventListener('keydown', e => {
   if (e.key === 'ArrowLeft')  { e.preventDefault(); onRotate(-1); }

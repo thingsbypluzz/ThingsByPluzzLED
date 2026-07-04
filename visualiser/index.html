@@ -252,20 +252,29 @@ input[type=color] {
     <div class="opt-group">
       <div class="opt-label">Animation</div>
       <select class="anim-select" id="animSelect">
-        <option value="0">Diamond Pulse</option>
+        <option value="0">Ripple</option>
         <option value="1">Star Fill Pulse</option>
-        <option value="2">Scanning Aura</option>
-        <option value="3">Continuous Organic</option>
-        <option value="4">Continuous Organic 2</option>
-        <option value="5">Radar</option>
-        <option value="6">Column Fill Pulse</option>
-        <option value="7">Column Wipe</option>
+        <option value="2">Sequence</option>
+        <option value="3">Seq Pulse</option>
+        <option value="4">Continuous Organic</option>
+        <option value="5">Continuous Organic 2</option>
+        <option value="6">Half Alternate</option>
+        <option value="7">Column Fill Pulse</option>
+        <option value="8">Column Wipe</option>
       </select>
     </div>
     <div class="opt-group">
       <div class="opt-label">Anim Speed</div>
       <input type="range" id="speedSlider" min="200" max="2000" value="900" step="10">
       <span class="opt-val" id="speedVal">900ms</span>
+    </div>
+    <div class="opt-group">
+      <div class="opt-label">Lights Anim</div>
+      <select class="anim-select" id="posAnimSelect">
+        <option value="0">Organic</option>
+        <option value="1">Zipper</option>
+        <option value="2">Wipe</option>
+      </select>
     </div>
     <div class="opt-group">
       <div class="opt-label">Options</div>
@@ -328,7 +337,7 @@ input[type=color] {
 <!-- CODE EDITOR -->
 <div class="editor-section">
   <div class="editor-header">
-    <span class="editor-anim-name" id="editorAnimName">Diamond Pulse</span>
+    <span class="editor-anim-name" id="editorAnimName">Ripple</span>
     <div class="editor-actions">
       <button class="btn-apply" id="btnApply">▶ Apply</button>
       <button class="btn-reset" id="btnReset">↺ Reset</button>
@@ -442,14 +451,13 @@ const state = {
   f1StopEnabled:   true,
   turnPosUnderlay: true,
   turnAnimIdx:     0,
+  posAnimIdx:      0,
 };
 
 let stopBlinkNumber   = 3;
 let stopBlinkDuration = 50;
 let stopGap           = 50;
 
-const DURATION_ANIM_ON  = 1500;
-const DURATION_ANIM_OFF = 600;
 const TURN_TIMEOUT      = 600;
 
 const sig = { lights: false, stop: false, left: false, right: false };
@@ -471,57 +479,63 @@ let curState = ST.IDLE;
 // =========================================================================
 // ANIMATION PARAM DEFINITIONS
 // =========================================================================
+// Kolejność zgodna z firmware v8.3 turnAnimations[] (turnAnimIdx 0-8)
 const ANIM_NAMES = [
-  'Diamond Pulse','Star Fill Pulse','Scanning Aura',
-  'Continuous Organic','Continuous Organic 2','Radar',
+  'Ripple','Star Fill Pulse','Sequence','Seq Pulse',
+  'Continuous Organic','Continuous Organic 2','Half Alternate',
   'Column Fill Pulse','Column Wipe'
 ];
 
 const ANIM_PARAM_DEFS = [
-  // 0: Diamond Pulse
+  // 0: Ripple
   [
-    { key:'waveFrontScale', label:'Wave Scale',  min:0.5,  max:3.0,  step:0.05, def:1.4  },
-    { key:'edgeSharpness',  label:'Edge Sharp',  min:0.05, max:1.5,  step:0.05, def:0.4  },
-    { key:'fadeStart',      label:'Fade Start',  min:0.3,  max:0.95, step:0.05, def:0.7  },
+    { key:'ringWidth',   label:'Ring Width',   min:1.0, max:8.0,  step:0.1, def:4.8 },
+    { key:'ringSpacing', label:'Ring Spacing', min:2.0, max:15.0, step:0.5, def:8.0 },
   ],
   // 1: Star Fill Pulse
   [
     { key:'edgeSharpness', label:'Edge Sharp', min:0.1, max:3.0, step:0.05, def:0.8 },
     { key:'edgeBias',      label:'Edge Bias',  min:-1.0,max:1.0, step:0.05, def:0.5 },
   ],
-  // 2: Scanning Aura
+  // 2: Sequence
   [
-    { key:'scanAmpl',    label:'Scan Ampl',    min:0.5, max:8.0, step:0.5, def:5.0 },
-    { key:'widthFactor', label:'Width Factor', min:0.2, max:6.0, step:0.1, def:2.2 },
+    { key:'fillFrac',   label:'Fill Frac',   min:0.05, max:0.5,  step:0.01,  def:0.2    },
+    { key:'fadeMult',   label:'Fade Mult',   min:1.0,  max:4.0,  step:0.1,   def:2.0    },
+    { key:'rowFalloff', label:'Row Falloff', min:0.01, max:0.15, step:0.005, def:0.0549 },
   ],
-  // 3: Continuous Organic
+  // 3: Seq Pulse
   [
-    { key:'ghosting',   label:'Ghosting',    min:1.0,  max:30.0, step:0.5,  def:10.0 },
-    { key:'colOffset',  label:'Col Offset',  min:0.01, max:0.5,  step:0.01, def:0.12 },
-    { key:'rowFalloff', label:'Row Falloff', min:0.05, max:0.8,  step:0.05, def:0.25 },
+    { key:'rowFalloff', label:'Row Falloff', min:0.01, max:0.15, step:0.005, def:0.0549 },
   ],
-  // 4: Continuous Organic 2
+  // 4: Continuous Organic (v8.3: pulsy Manhattan z poświatą, zastępuje staggered-wave)
+  [
+    { key:'travelDist',   label:'Travel Dist',   min:5,  max:40, step:1, def:21 },
+    { key:'ringWidth',    label:'Ring Width',    min:1,  max:6,  step:1, def:2  },
+    { key:'ghostLen',     label:'Ghost Len',     min:1,  max:16, step:1, def:8  },
+    { key:'pulseSpacing', label:'Pulse Spacing', min:4,  max:30, step:1, def:16 },
+  ],
+  // 5: Continuous Organic 2 (v8.3: dodana faza fade-out + gap po sweepie)
   [
     { key:'colSpan',    label:'Col Span',    min:0.1, max:1.5,  step:0.05, def:0.7  },
     { key:'sweep',      label:'Sweep',       min:0.5, max:8.0,  step:0.1,  def:2.5  },
-    { key:'fadeStart',  label:'Fade Start',  min:0.5, max:0.99, step:0.05, def:0.8  },
+    { key:'sweepMult',  label:'Sweep Mult',  min:1.0, max:3.0,  step:0.1,  def:1.5  },
+    { key:'fadeFrac',   label:'Fade Frac',   min:0.05,max:0.5,  step:0.05, def:0.2  },
     { key:'rowFalloff', label:'Row Falloff', min:0.05,max:0.8,  step:0.05, def:0.2  },
   ],
-  // 5: Radar
+  // 6: Half Alternate
   [
-    { key:'headWidth',  label:'Head Width',  min:0.5, max:8.0, step:0.5, def:3.0 },
-    { key:'tailLength', label:'Tail Length', min:0.5, max:8.0, step:0.5, def:3.0 },
-    { key:'tailPow',    label:'Tail Pow',    min:0.5, max:4.0, step:0.1, def:1.5 },
+    { key:'fadeFrac', label:'Fade Frac', min:0.1, max:1.0, step:0.01, def:0.4510 },
+    { key:'overlap',  label:'Overlap',   min:0.0, max:0.5, step:0.01, def:0.1804 },
   ],
-  // 6: Column Fill Pulse
+  // 7: Column Fill Pulse (v8.3: wirtualna kolumna -1 dla płynniejszej krawędzi)
   [
-    { key:'fillFrac', label:'Fill Frac', min:0.05, max:0.95, step:0.05, def:0.3 },
+    { key:'fillFrac', label:'Fill Frac', min:0.05, max:0.95, step:0.01, def:0.302 },
   ],
-  // 7: Column Wipe
+  // 8: Column Wipe (v8.3: doprecyzowane stałe czasowe)
   [
-    { key:'tFillEnd', label:'Fill End', min:0.05, max:0.5,  step:0.05, def:0.30 },
-    { key:'tHoldOn',  label:'Hold On',  min:0.1,  max:0.7,  step:0.05, def:0.40 },
-    { key:'tWipeEnd', label:'Wipe End', min:0.5,  max:1.0,  step:0.05, def:0.90 },
+    { key:'tFillEnd', label:'Fill End', min:0.05, max:0.5,  step:0.001, def:0.302 },
+    { key:'tHoldOn',  label:'Hold On',  min:0.1,  max:0.7,  step:0.001, def:0.4   },
+    { key:'tWipeEnd', label:'Wipe End', min:0.5,  max:1.0,  step:0.001, def:0.902 },
   ],
 ];
 
@@ -539,28 +553,39 @@ const animParamVals = ANIM_PARAM_DEFS.map(defs => {
 // =========================================================================
 const ANIM_SOURCES_DEFAULT = [
 
-// 0: Diamond Pulse
+// 0: Ripple — pierścienie wygaszenia biegnące od środka na zewnątrz (v8.3, zastępuje Diamond Pulse)
 `  const rM = (color >> 16) & 0xFF, gM = (color >> 8) & 0xFF, bM = color & 0xFF;
-  const gp = (now % state.turnAnimSpeed) / state.turnAnimSpeed;
+  const maxDist = TURN_MAX_DIST + 0.5;
+  let msPerUnit = state.turnAnimSpeed / maxDist;
+  if (msPerUnit <= 0) msPerUnit = 1;
+  const spawnMs   = p.ringSpacing * msPerUnit;
+  const ringCount = Math.floor(maxDist / p.ringSpacing) + 2;
+  const cycleMs   = ringCount * spawnMs + state.turnAnimSpeed;
+  const t = now % cycleMs;
   for (let c = 0; c < TURN_COLS; c++) {
     for (let r = 0; r < TURN_ROWS; r++) {
       const dist = Math.sqrt((c - TURN_CENTER_X) ** 2 + (r - TURN_CENTER_Y) ** 2);
-      const waveFront = gp * p.waveFrontScale;
-      let heat = Math.max(0, Math.min(1, 1.0 - Math.abs(dist / TURN_MAX_DIST - waveFront) / p.edgeSharpness));
-      if (gp > p.fadeStart) heat *= (1.0 - (gp - p.fadeStart) / (1.0 - p.fadeStart));
-      if (heat > 0.01) {
-        const [rv, gv, bv] = turnLedRGB(rM, gM, bM, heat);
-        setLed(buf, sIdx, c, r, rv, gv, bv);
+      let heat = 1.0;
+      for (let k = 0; k <= ringCount; k++) {
+        const tk = k * spawnMs;
+        if (t < tk) break;
+        const ringR = (t - tk) / msPerUnit;
+        if (ringR > maxDist + p.ringWidth) continue;
+        const delta = Math.abs(dist - ringR);
+        if (delta >= p.ringWidth) continue;
+        heat *= 1 - (p.ringWidth - delta) / p.ringWidth;
       }
+      const [rv, gv, bv] = turnLedRGB(rM, gM, bM, heat);
+      setLed(buf, sIdx, c, r, rv, gv, bv);
     }
   }`,
 
-// 1: Star Fill Pulse
+// 1: Star Fill Pulse (v8.3: zakres kolumn rozszerzony o wirtualną kolumnę -1 dla płynniejszej krawędzi)
 `  const rM = (color >> 16) & 0xFF, gM = (color >> 8) & 0xFF, bM = color & 0xFF;
   const gp = (now % state.turnAnimSpeed) / state.turnAnimSpeed;
   const growth = Math.sin(gp * Math.PI);
   const currentRadius = growth * TURN_MAX_DIST;
-  for (let c = 0; c < TURN_COLS; c++) {
+  for (let c = -1; c < TURN_COLS; c++) {
     for (let r = 0; r < TURN_ROWS; r++) {
       const dist = Math.sqrt((c - TURN_CENTER_X) ** 2 + (r - TURN_CENTER_Y) ** 2);
       const heat = Math.max(0, Math.min(1, (currentRadius - dist) / p.edgeSharpness + p.edgeBias));
@@ -571,33 +596,37 @@ const ANIM_SOURCES_DEFAULT = [
     }
   }`,
 
-// 2: Scanning Aura
+// 2: Sequence — 3 sekcje pionowe, wypełnienie od środka, fadeOut 2x dłuższy niż fill (v8.3, zastępuje Scanning Aura)
 `  const rM = (color >> 16) & 0xFF, gM = (color >> 8) & 0xFF, bM = color & 0xFF;
-  const gp = (now % state.turnAnimSpeed) / state.turnAnimSpeed;
-  const centerRow = 3.5 + Math.sin(gp * 2.0 * Math.PI) * p.scanAmpl;
-  for (let c = 0; c < TURN_COLS; c++) {
-    for (let r = 0; r < TURN_ROWS; r++) {
-      const heat = Math.max(0, Math.min(1, 1.0 - Math.abs(r - centerRow) / p.widthFactor));
-      if (heat > 0.02) {
-        const [rv, gv, bv] = turnLedRGB(rM, gM, bM, heat);
-        setLed(buf, sIdx, c, r, rv, gv, bv);
-      }
-    }
-  }`,
+  const tMs = now % state.turnAnimSpeed;
+  const fillMs = state.turnAnimSpeed * p.fillFrac;
+  const fadeMs = fillMs * p.fadeMult;
 
-// 3: Continuous Organic
-`  const rM = (color >> 16) & 0xFF, gM = (color >> 8) & 0xFF, bM = color & 0xFF;
-  const waveDur = state.turnAnimSpeed;
-  const waveGap = waveDur / 2;
-  const cycle   = waveDur + waveGap;
-  for (let c = 0; c < TURN_COLS; c++) {
-    const offset    = c * p.colOffset * waveDur;
-    const localTime = ((now - offset) % cycle + cycle) % cycle;
-    const progress  = (localTime < waveDur) ? localTime / (waveDur / 2.0) : 0;
-    if (progress > 0) {
+  function rowFillHeat(row, fillP) {
+    if (fillP >= 1) return 1;
+    if (fillP <= 0) return 0;
+    if (fillP >= 220 / 255) return 1;
+    const dHalf = Math.abs(row - 3.5) * 2;
+    const rowFull = Math.max(0, 1 - dHalf * p.rowFalloff);
+    return rowFull * fillP;
+  }
+
+  function sectionHeat(sec, row) {
+    const fillStart = sec * fillMs;
+    const fillEnd   = fillStart + fillMs;
+    const fadeEnd   = fillEnd + fadeMs;
+    if (tMs < fillStart) return 0;
+    if (tMs < fillEnd) return rowFillHeat(row, (tMs - fillStart) / fillMs);
+    if (tMs < fadeEnd) return 1 - (tMs - fillEnd) / fadeMs;
+    return 0;
+  }
+
+  for (let sec = 0; sec < 3; sec++) {
+    const col0 = Math.floor(sec * TURN_COLS / 3);
+    const col1 = Math.floor((sec + 1) * TURN_COLS / 3);
+    for (let c = col0; c < col1; c++) {
       for (let r = 0; r < TURN_ROWS; r++) {
-        let heat = Math.max(0, Math.min(1, progress - Math.abs(r - 3.5) * p.rowFalloff));
-        if (heat > 1.0) heat = Math.max(0, 1.0 - (heat - 1.0) * (2.0 / p.ghosting));
+        const heat = sectionHeat(sec, r);
         if (heat > 0.02) {
           const [rv, gv, bv] = turnLedRGB(rM, gM, bM, heat);
           setLed(buf, sIdx, c, r, rv, gv, bv);
@@ -606,13 +635,104 @@ const ANIM_SOURCES_DEFAULT = [
     }
   }`,
 
-// 4: Continuous Organic 2
+// 3: Seq Pulse — 3 sekcje pionowe, wypełnienie od środka i zwrotne zamknięcie do zera, kolejno bez nakładania (v8.3, nowa)
 `  const rM = (color >> 16) & 0xFF, gM = (color >> 8) & 0xFF, bM = color & 0xFF;
-  const gp      = (now % state.turnAnimSpeed) / state.turnAnimSpeed;
+  const tMs = now % state.turnAnimSpeed;
+  const secDur = state.turnAnimSpeed / 3;
+  const fillMs = secDur / 2;
+
+  function rowFillHeat(row, fillP) {
+    if (fillP >= 1) return 1;
+    if (fillP <= 0) return 0;
+    if (fillP >= 220 / 255) return 1;
+    const dHalf = Math.abs(row - 3.5) * 2;
+    const rowFull = Math.max(0, 1 - dHalf * p.rowFalloff);
+    return rowFull * fillP;
+  }
+
+  function sectionHeat(sec, row) {
+    const secStart = sec * secDur;
+    const fillEnd  = secStart + fillMs;
+    const secEnd   = secStart + secDur;
+    if (tMs < secStart || fillMs === 0) return 0;
+    if (tMs < fillEnd) return rowFillHeat(row, (tMs - secStart) / fillMs);
+    if (tMs < secEnd) return rowFillHeat(row, 1 - (tMs - fillEnd) / fillMs);
+    return 0;
+  }
+
+  for (let sec = 0; sec < 3; sec++) {
+    const col0 = Math.floor(sec * TURN_COLS / 3);
+    const col1 = Math.floor((sec + 1) * TURN_COLS / 3);
+    for (let c = col0; c < col1; c++) {
+      for (let r = 0; r < TURN_ROWS; r++) {
+        const heat = sectionHeat(sec, r);
+        if (heat > 0.02) {
+          const [rv, gv, bv] = turnLedRGB(rM, gM, bM, heat);
+          setLed(buf, sIdx, c, r, rv, gv, bv);
+        }
+      }
+    }
+  }`,
+
+// 4: Continuous Organic — pulsy (odległość Manhattan) z wirtualnego źródła, z poświatą (v8.3, zastępuje staggered-wave)
+`  const rM = (color >> 16) & 0xFF, gM = (color >> 8) & 0xFF, bM = color & 0xFF;
+  const SOURCE_COL = -3;
+
+  function distM(c, r, cx, cy) { return Math.abs(c - cx) + Math.abs(r - cy); }
+  function smoothFalloff(u) { return Math.pow(Math.max(0, Math.min(1, u)), 1.5); }
+
+  let msPerUnit = state.turnAnimSpeed / p.travelDist;
+  if (msPerUnit <= 0) msPerUnit = 1;
+  const rRem = (now / msPerUnit) % p.pulseSpacing;
+
+  const farDist = distM(TURN_COLS - 1, TURN_ROWS - 1, SOURCE_COL, TURN_CENTER_Y);
+  const maxDist = farDist + p.ringWidth + p.ghostLen;
+  const pulsesOnScreen = Math.floor(maxDist / p.pulseSpacing) + 2;
+
+  for (let c = 0; c < TURN_COLS; c++) {
+    for (let r = 0; r < TURN_ROWS; r++) {
+      const dist = distM(c, r, SOURCE_COL, TURN_CENTER_Y);
+      let heat = 0;
+      for (let k = 0; k < pulsesOnScreen; k++) {
+        const ringR = rRem + k * p.pulseSpacing;
+        if (ringR > maxDist) break;
+
+        const delta = Math.abs(dist - ringR);
+        if (delta < p.ringWidth) {
+          const h = smoothFalloff((p.ringWidth - delta) / p.ringWidth);
+          if (h > heat) heat = h;
+        }
+
+        const behind = ringR - dist;
+        if (behind > 0 && behind <= p.ghostLen) {
+          const g = smoothFalloff((p.ghostLen - behind) / p.ghostLen);
+          if (g > heat) heat = g;
+        }
+      }
+      if (heat > 0.02) {
+        const [rv, gv, bv] = turnLedRGB(rM, gM, bM, heat);
+        setLed(buf, sIdx, c, r, rv, gv, bv);
+      }
+    }
+  }`,
+
+// 5: Continuous Organic 2 (v8.3: sweep → hold+fade → gap w jednym cyklu, zamiast fade progowego w gp)
+`  const rM = (color >> 16) & 0xFF, gM = (color >> 8) & 0xFF, bM = color & 0xFF;
+  const sweepMs = state.turnAnimSpeed * p.sweepMult;
+  const fadeMs  = state.turnAnimSpeed * p.fadeFrac;
+  const gapMs   = fadeMs;
+  const cycleMs = sweepMs + fadeMs + gapMs;
+  let t = now % cycleMs;
+
+  if (t >= sweepMs + fadeMs) return;  // gap: wygaszone
+  let fadeMul = 1;
+  if (t >= sweepMs) { fadeMul = 1 - (t - sweepMs) / fadeMs; t = sweepMs; }
+
+  const gp      = Math.min(1, t / state.turnAnimSpeed);
   const colStep = p.colSpan / (TURN_COLS - 1);
   for (let c = 0; c < TURN_COLS; c++) {
     let colProg = Math.max(0, Math.min(1, (gp - c * colStep) * p.sweep));
-    if (gp > p.fadeStart) colProg *= (1.0 - (gp - p.fadeStart) / (1.0 - p.fadeStart));
+    colProg *= fadeMul;
     if (colProg > 0) {
       for (let r = 0; r < TURN_ROWS; r++) {
         const heat = Math.max(0, Math.min(1, colProg * 1.5 - Math.abs(r - 3.5) * p.rowFalloff));
@@ -624,34 +744,47 @@ const ANIM_SOURCES_DEFAULT = [
     }
   }`,
 
-// 5: Radar
+// 6: Half Alternate — góra/dół naprzemiennie, crossfade z easeOut i lekkim nakładaniem (v8.3, zastępuje Radar)
 `  const rM = (color >> 16) & 0xFF, gM = (color >> 8) & 0xFF, bM = color & 0xFF;
-  const gp       = (now % state.turnAnimSpeed) / state.turnAnimSpeed;
-  const waveHead = gp * (TURN_COLS + p.tailLength);
+  const cycle = (now % state.turnAnimSpeed) / state.turnAnimSpeed;
+
+  function easeOut(t) { return 1 - (1 - t) * (1 - t); }
+  function fadeLevel(t, fadeDur, overlap, rising) {
+    const start = rising ? fadeDur * (1 - overlap) : 0;
+    const end   = rising ? fadeDur * (2 - overlap) : fadeDur;
+    if (t <= start) return rising ? 0 : 1;
+    if (t >= end) return rising ? 1 : 0;
+    const q = (t - start) / (end - start);
+    return rising ? easeOut(q) : 1 - easeOut(q);
+  }
+
+  let halfT, upperRising;
+  if (cycle < 0.5) { halfT = cycle * 2; upperRising = true; }
+  else { halfT = (cycle - 0.5) * 2; upperRising = false; }
+
+  const upperMult = fadeLevel(halfT, p.fadeFrac, p.overlap, upperRising);
+  const lowerMult = fadeLevel(halfT, p.fadeFrac, p.overlap, !upperRising);
+  const midRow = TURN_ROWS / 2;
+
   for (let c = 0; c < TURN_COLS; c++) {
-    const dist = waveHead - c;
-    let heat = 0;
-    if (dist >= 0 && dist <= p.headWidth) {
-      heat = 1.0;
-    } else if (dist > p.headWidth && dist <= p.headWidth + p.tailLength) {
-      heat = Math.pow(Math.max(0, 1.0 - (dist - p.headWidth) / p.tailLength), p.tailPow);
-    }
-    if (heat > 0.01) {
-      for (let r = 0; r < TURN_ROWS; r++) {
+    for (let r = 0; r < TURN_ROWS; r++) {
+      const heat = r < midRow ? upperMult : lowerMult;
+      if (heat > 0.02) {
         const [rv, gv, bv] = turnLedRGB(rM, gM, bM, heat);
         setLed(buf, sIdx, c, r, rv, gv, bv);
       }
     }
   }`,
 
-// 6: Column Fill Pulse
+// 7: Column Fill Pulse (v8.3: wirtualna kolumna -1 włączona do zakresu przejścia, dla płynniejszej krawędzi)
 `  const rM = (color >> 16) & 0xFF, gM = (color >> 8) & 0xFF, bM = color & 0xFF;
+  const edgeSpan = TURN_COLS + 1;
   const cycle = (now % state.turnAnimSpeed) / state.turnAnimSpeed;
   let edge;
   if (cycle < p.fillFrac)
-    edge = (cycle / p.fillFrac) * TURN_COLS;
+    edge = -1 + (cycle / p.fillFrac) * edgeSpan;
   else
-    edge = (1.0 - (cycle - p.fillFrac) / (1.0 - p.fillFrac)) * TURN_COLS;
+    edge = -1 + (1.0 - (cycle - p.fillFrac) / (1.0 - p.fillFrac)) * edgeSpan;
   for (let c = 0; c < TURN_COLS; c++) {
     if (c >= edge) continue;
     for (let r = 0; r < TURN_ROWS; r++) {
@@ -660,7 +793,7 @@ const ANIM_SOURCES_DEFAULT = [
     }
   }`,
 
-// 7: Column Wipe
+// 8: Column Wipe
 `  const rM = (color >> 16) & 0xFF, gM = (color >> 8) & 0xFF, bM = color & 0xFF;
   const cycle = (now % state.turnAnimSpeed) / state.turnAnimSpeed;
   for (let c = 0; c < TURN_COLS; c++) {
@@ -703,9 +836,27 @@ const compiledAnims = ANIM_SOURCES_DEFAULT.map(src => {
 });
 
 // =========================================================================
-// LIGHTS ON/OFF ANIMATION (fixed — not user-editable)
+// LIGHTS ON/OFF ANIMATIONS (fixed — not user-editable)
+// Ported from firmware v8.3 posAnimations[] (ORGANIC/ZIPPER/WIPE), fixed-point
+// uint8_t 0-255 math converted back to float 0-1 (JS has an FPU, no need to
+// avoid float) — see CLAUDE.md "Skala heat w animacjach" for context.
 // =========================================================================
-function renderOrganicTurn(buf, sIdx, progress, color) {
+const POS_ANIM_NAMES = ['Organic', 'Zipper', 'Wipe'];
+
+const POS_WIPE_MS_MID   = 500;
+const POS_WIPE_MS_GAP   = 0;
+const POS_WIPE_MS_EDGE  = 800;
+const POS_WIPE_MS_TOTAL = POS_WIPE_MS_MID + POS_WIPE_MS_GAP + POS_WIPE_MS_EDGE;
+
+const POS_ANIM_DURATIONS = [
+  { on: 1500, off: 600  },              // Organic
+  { on: 1500, off: 1000 },              // Zipper
+  { on: POS_WIPE_MS_TOTAL, off: POS_WIPE_MS_TOTAL }, // Wipe
+];
+
+function easeOut(t) { return 1 - (1 - t) * (1 - t); }
+
+function renderPosOrganic(buf, sIdx, progress, color) {
   const rM = (color >> 16) & 0xFF, gM = (color >> 8) & 0xFF, bM = color & 0xFF;
   const colStep = 0.7 / (TURN_COLS - 1);
   for (let c = 0; c < TURN_COLS; c++) {
@@ -721,6 +872,94 @@ function renderOrganicTurn(buf, sIdx, progress, color) {
     }
   }
 }
+
+// --- ZIPPER: stały stagger startów kolumn, rosnący czas wypełnienia kolumny ---
+const ZIPPER_STAGGER  = 4 / 255;
+const ZIPPER_FILL_MIN = 12 / 255;
+const ZIPPER_FILL_MAX = 1 - (TURN_COLS - 1) * ZIPPER_STAGGER;
+
+function zipperColFill(progress, col) {
+  const colStart = col * ZIPPER_STAGGER;
+  const colDur   = ZIPPER_FILL_MIN + (ZIPPER_FILL_MAX - ZIPPER_FILL_MIN) * col / (TURN_COLS - 1);
+  const colEnd   = colStart + colDur;
+  if (progress <= colStart) return 0;
+  if (progress >= colEnd) return 1;
+  return (progress - colStart) / colDur;
+}
+function zipperRowHeat(row, colFill) {
+  if (colFill <= 0) return 0;
+  if (colFill >= 1) return 1;
+  const edgeOrder = Math.min(row, TURN_ROWS - 1 - row);
+  const ringCount = TURN_ROWS / 2;
+  const rowStart = edgeOrder / ringCount;
+  const rowEnd   = (edgeOrder + 1) / ringCount;
+  if (colFill <= rowStart) return 0;
+  if (colFill >= rowEnd) return 1;
+  return (colFill - rowStart) / (rowEnd - rowStart);
+}
+function renderPosZipper(buf, sIdx, progress, color) {
+  const rM = (color >> 16) & 0xFF, gM = (color >> 8) & 0xFF, bM = color & 0xFF;
+  for (let col = 0; col < TURN_COLS; col++) {
+    const colFill = easeOut(zipperColFill(progress, col));
+    if (colFill <= 0) continue;
+    for (let row = 0; row < TURN_ROWS; row++) {
+      const heat = zipperRowHeat(row, colFill);
+      if (heat > 0.02) {
+        const [rv, gv, bv] = lightsLedRGB(rM, gM, bM, heat);
+        setLed(buf, sIdx, col, row, rv, gv, bv);
+      }
+    }
+  }
+}
+
+// --- WIPE: środkowe 4 wiersze i skrajne 4 wiersze wypełniają się w przeciwnych kierunkach ---
+function renderPosWipe(buf, sIdx, progress, color, filling) {
+  const rM = (color >> 16) & 0xFF, gM = (color >> 8) & 0xFF, bM = color & 0xFF;
+  const [rv, gv, bv] = lightsLedRGB(rM, gM, bM, 1.0);
+  const tMidEnd    = POS_WIPE_MS_MID / POS_WIPE_MS_TOTAL;
+  const tEdgeStart = (POS_WIPE_MS_MID + POS_WIPE_MS_GAP) / POS_WIPE_MS_TOTAL;
+
+  for (let row = 0; row < TURN_ROWS; row++) {
+    const midRow  = (row >= 2 && row <= 5);
+    const edgeRow = (row <= 1 || row >= 6);
+    if (!midRow && !edgeRow) continue;
+
+    for (let col = 0; col < TURN_COLS; col++) {
+      let on = false;
+
+      if (midRow) {
+        if (filling) {
+          if (progress >= tMidEnd) on = true;
+          else { const p = easeOut(progress / tMidEnd); on = col >= (1 - p) * TURN_COLS; }
+        } else {
+          if (progress >= tMidEnd) on = false;
+          else { const p = easeOut(progress / tMidEnd); on = col >= p * TURN_COLS; }
+        }
+      } else {
+        if (filling) {
+          if (progress >= tEdgeStart) {
+            const p = easeOut((progress - tEdgeStart) / (1 - tEdgeStart));
+            on = col < p * TURN_COLS;
+          }
+        } else {
+          if (progress < tEdgeStart) on = true;
+          else {
+            const p = easeOut((progress - tEdgeStart) / (1 - tEdgeStart));
+            on = col >= p * TURN_COLS;
+          }
+        }
+      }
+
+      if (on) setLed(buf, sIdx, col, row, rv, gv, bv);
+    }
+  }
+}
+
+const posAnimations = [
+  (buf, sIdx, p, color, filling) => renderPosOrganic(buf, sIdx, filling ? p : 1 - p, color),
+  (buf, sIdx, p, color, filling) => renderPosZipper(buf, sIdx, filling ? p : 1 - p, color),
+  (buf, sIdx, p, color, filling) => renderPosWipe(buf, sIdx, p, color, filling),
+];
 
 // =========================================================================
 // RENDER FRAME
@@ -776,14 +1015,16 @@ function renderFrame(now) {
   clearBuf(bufLeft);
 
   if (curState === ST.ANIM_ON) {
-    const prog = Math.min(1, (now - animStartTime) / DURATION_ANIM_ON);
-    for (let s = 0; s < 2; s++) renderOrganicTurn(bufs[s], s, prog, colorConfig.lightsOn);
-    if (prog >= 1.0) curState = ST.IDLE;
+    const dur  = POS_ANIM_DURATIONS[state.posAnimIdx].on;
+    const prog = Math.min(1, (now - animStartTime) / dur);
+    for (let s = 0; s < 2; s++) posAnimations[state.posAnimIdx](bufs[s], s, prog, colorConfig.lightsOn, true);
+    if ((now - animStartTime) >= dur) curState = ST.IDLE;
 
   } else if (curState === ST.ANIM_OFF) {
-    const prog = Math.min(1, (now - animStartTime) / DURATION_ANIM_OFF);
-    for (let s = 0; s < 2; s++) renderOrganicTurn(bufs[s], s, 1.0 - prog, colorConfig.lightsOn);
-    if (prog >= 1.0) curState = ST.IDLE;
+    const dur  = POS_ANIM_DURATIONS[state.posAnimIdx].off;
+    const prog = Math.min(1, (now - animStartTime) / dur);
+    for (let s = 0; s < 2; s++) posAnimations[state.posAnimIdx](bufs[s], s, prog, colorConfig.lightsOn, false);
+    if ((now - animStartTime) >= dur) curState = ST.IDLE;
 
   } else {
     for (let s = 0; s < 2; s++) {
@@ -1091,6 +1332,10 @@ function setupUI() {
   document.getElementById('animSelect').addEventListener('change', e => {
     state.turnAnimIdx = parseInt(e.target.value);
     loadAnimEditor(state.turnAnimIdx);
+  });
+
+  document.getElementById('posAnimSelect').addEventListener('change', e => {
+    state.posAnimIdx = parseInt(e.target.value);
   });
 
   const speedSlider = document.getElementById('speedSlider');
