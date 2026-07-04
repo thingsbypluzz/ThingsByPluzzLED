@@ -78,7 +78,7 @@ Jeśli projekt urośnie, migracja jest prosta.
 
 ## Kluczowe struktury danych z firmware (referencja)
 
-### Wersja firmware: v8.3 (mustang_working.ino)
+### Wersja firmware: v8.3 (mustangLEDTailLights.ino)
 
 ### Układ fizyczny matrycy
 ```
@@ -196,9 +196,11 @@ Od v8.0 firmware nie liczy już jasności/"heat" animacji we `float` — wszystk
 ThingsByPluzzLED/          ← publiczne repo na GitHubie
 ├── CLAUDE.md
 ├── firmware/
-│   ├── mustang_working.ino       ← firmware v8.3
-│   ├── mustang_settings.h
-│   └── mustang_perceptual.h
+│   └── mustangLEDTailLights/     ← nazwa folderu = nazwa .ino (wymóg Arduino IDE)
+│       ├── mustangLEDTailLights.ino  ← firmware v8.3
+│       ├── mustang_settings.h
+│       ├── mustang_perceptual.h
+│       └── mustang_lut.h
 └── visualiser/
     └── animation_preview.html    ← cała aplikacja (jeden plik HTML+JS)
 ```
@@ -279,9 +281,11 @@ Folder: `LED_TailLights` (Google Drive, właściciel: pluzztezeusz@gmail.com)
 ```
 ThingsByPluzzLED/
 ├── firmware/
-│   ├── mustang_working.ino       ← główny plik firmware v8.3
-│   ├── mustang_settings.h        ← struktura Settings + EEPROM defaults
-│   └── mustang_perceptual.h      ← konwersja jasności % → NeoPixel (γ=2.2)
+│   └── mustangLEDTailLights/         ← nazwa folderu = nazwa .ino (wymóg Arduino IDE)
+│       ├── mustangLEDTailLights.ino  ← główny plik firmware v8.3
+│       ├── mustang_settings.h        ← struktura Settings + EEPROM defaults
+│       ├── mustang_perceptual.h      ← konwersja jasności % → NeoPixel (γ=2.2)
+│       └── mustang_lut.h             ← LUT sinusa + fixed-point helpery (v8.0+)
 ├── visualiser/
 │   └── animation_preview.html    ← wizualizator (gotowy, single-file)
 └── CLAUDE.md

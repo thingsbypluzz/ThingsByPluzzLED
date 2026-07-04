@@ -8,8 +8,8 @@
 #include <Arduino.h>
 #include <avr/pgmspace.h>
 
-// 0xAB: jasności STOP/TURN/POS w EEPROM jako 0–100 % (perceptualna skala), v6.5
-#define SETTINGS_MAGIC 0xAB
+// 0xAC: POSITION ANIMATION (posAnimIdx), v7.0
+#define SETTINGS_MAGIC 0xAC
 
 struct Settings {
   uint8_t magic;
@@ -24,6 +24,7 @@ struct Settings {
   int turnAnimIdx;
   int turnAnimSpeed;
   int turnPosUnderlay;  // 0/1: podkład pozycyjnych pod animację TURN (gdy światła z auta ON)
+  int posAnimIdx;       // animacja LIGHTS ON/OFF (ORGANIC / ZIPPER / WIPE)
 };
 
 const Settings DEFAULT_SETTINGS PROGMEM = {
@@ -36,9 +37,10 @@ const Settings DEFAULT_SETTINGS PROGMEM = {
   1,    // colorTurnIdx  (ORANGE)
   0,    // colorLightsIdx (RED)
   1,    // f1StopEnabled
-  0,    // turnAnimIdx (DIAMOND)
+  0,    // turnAnimIdx (RIPPLE)
   900,  // turnAnimSpeed [ms]
-  1     // turnPosUnderlay (ON)
+  1,    // turnPosUnderlay (ON)
+  0     // posAnimIdx (ORGANIC)
 };
 
 #endif

@@ -1,20 +1,11 @@
 // =========================================================================
 // MUSTANG LED CONTROLLER
-// v6.24 - Wadliwe LED: osobna tabela PROGMEM na lampę lewą i prawą.
-// v6.23 - Tabela wadliwych LED (PROGMEM): pominięcie + przesunięcie indeksów fizycznych.
-// v6.22 - Krok 2: mapa 2×8×8 (blok0=0–63 wewn., blok1=64–127); row-major; lewa lustrzana.
-// v6.21 - Krok 1: 128 LED/pin (2× blok 64); TURN_COLS 16. Mapa bloków → krok 2.
-// v6.20 - Etykiety configMenu w PROGMEM (osobne stringi); OLED czyta strncpy_P.
-// v6.19 - updateOLED + F() (flash); NeoPixel→begin() (heap, nie BSS — więcej miejsca na stos).
-// v6.18 - 2× osobny bufor statyczny (nie współdzielony); beginStatic bez cichego fail.
-// v6.17 - 1× bufor NeoPixel (render+show/strip); configMenu w PROGMEM; colorConfig×1.
-// v6.16 - Bufory NeoPixel statyczne (BSS, bez malloc); mapa inline (−192 B RAM).
-// v6.15 - Układ 12×8 (96 LED/pin); TURN_COLS 8→12.
-// v6.14 - Cofnięto statyczne bufory NeoPixel (korupcja RAM); stripy→begin() na starcie setup.
-// v6.13 - Statyczne bufory NeoPixel (bez malloc); stripy przed OLED; poprawiony boot-check.
-// v6.12 - 8×8/pin: pełne pętle TURN_COLS; mapa row-major; boot-check stripów + RAM na OLED.
-// v6.11 - Układ 16×8 (2× matryca 8×8, 128 LED/pin); mapa row-major; blok0 = wewnętrzna prawa.
-// v6.10 - Menu CHECK LED: podmenu TEST/BACK; sekwencja R-G-B-W × kolumna × lewa/prawa (300 ms/krok).
+// v8.3 - POSITION: ZIPPER (stały stagger startów, rosnący czas wypełnienia kolumn).
+// v8.2 - Poprawiono aniamcje pozycji
+// v8.1 - Poprawiono aniamcje kierunków
+// v8.0 - Zmieniono wszystkie skale → uint8_t (bez float).
+// v7.1 - Ekran główny: diagram stanów wejść (STOP/POSI/LEFT/RIGH) zamiast STATUS + opis.
+// v7.0 - POSITION ANIMATION: ORGANIC / FILLPULS / WIPE; osobne czasy ON/OFF; EEPROM 0xAC.
 // =========================================================================
 
 #include <Adafruit_NeoPixel.h>
@@ -26,6 +17,7 @@
 #include "SSD1306AsciiWire.h"
 #include "mustang_settings.h"
 #include "mustang_perceptual.h"  // po settings — prototypy Arduino po całym bloku #include
+#include "mustang_lut.h"
 
 #define WATCHDOG_TIMEOUT WDTO_4S
 
@@ -54,9 +46,12 @@ SSD1306AsciiWire oled;
 #define TURN_COLS               16
 #define TURN_ROWS                8
 #define NUMPIXELS_TURN    (2 * LEDS_PER_BLOCK)  // 128 = 2× matryca 8×8
-#define TURN_CENTER_X    ((TURN_COLS - 1) * 0.5f)
-#define TURN_CENTER_Y    ((TURN_ROWS - 1) * 0.5f)
-#define TURN_MAX_DIST     8.3f
+#define TURN_CENTER_X        ((TURN_COLS - 1) / 2)
+#define TURN_CENTER_Y        ((TURN_ROWS - 1) / 2)
+#define TURN_MAX_MANHATTAN   12   // max |dx|+|dy| na siatce 16×8
+#define TURN_MAX_CHEB         8   // max max(|dx|,|dy|)
+#define TURN_MAX_DIST10      83   // 8.3 px ×10 — oryginalny TURN_MAX_DIST
+#define HEAT_MIN_VISIBLE      5   // ≈0.02 × 255
 
 // --- PARAMETRY JASNOŚCI ---
 #define TEST_MAX_BRIGHT        10
@@ -66,12 +61,6 @@ SSD1306AsciiWire oled;
 const int stopBlinkNumber   = 3;
 const int stopBlinkDuration = 50;
 const int stopGap           = 50;
-
-// --- TIMINGI ---
-const unsigned long DURATION_TURN_ON  = 1500;
-const unsigned long DURATION_TURN_OFF = 600;
-
-
 
 // --- TIMINGI DLA FILTRA KIERUNKOWSKAZÓW ---
 unsigned long lastLeftPulseTime  = 0;
@@ -181,6 +170,8 @@ int colorLightsIdx = 0;
 int turnAnimIdx    = 0;
 int turnAnimSpeed  = 900;  // ms — globalne tempo wszystkich animacji kierunkowskazów
 int turnPosUnderlay = 1;   // 1 = podkład pozycyjnych pod TURN (gdy światła ON z auta)
+int posAnimIdx     = 0;    // animacja LIGHTS ON/OFF (EEPROM: 0–2)
+int posAnimMenuIdx = 0;    // menu podglądu: 0,1=ORGANIC ON/OFF, 2,3=ZIPPER…, 4,5=WIPE…
 
 
 void syncColors() {
@@ -202,34 +193,38 @@ void syncColors() {
 typedef void (*TurnAnimFunc)(int stripIdx, uint32_t color);
 
 // Forward declarations
-void renderDiamondPulse(int sIdx, uint32_t color);
+void renderRipple(int sIdx, uint32_t color);
 void renderStarFillPulse(int sIdx, uint32_t color);
-void renderScanningAura(int sIdx, uint32_t color);
-void renderContinuousOrganicTurn(int sIdx, uint32_t color, float ghosting);
+void renderSequence(int sIdx, uint32_t color);
+void renderSeqPulse(int sIdx, uint32_t color);
+void renderContinuousOrganicTurn(int sIdx, uint32_t color);
 void renderContinuousOrganicTurn2(int sIdx, uint32_t color);
 
-void renderRadarTurnCalculated(int sIdx, uint32_t color, unsigned long duration, float headWidth, float tailLength);
+void renderHalfAlternateTurn(int sIdx, uint32_t color);
 void renderColumnFillPulse(int sIdx, uint32_t color);
 void renderColumnWipe(int sIdx, uint32_t color);
 
 // Wrappery — ujednolicona sygnatura (int, uint32_t), używają globalnego turnAnimSpeed
-void anim_Diamond(int sIdx, uint32_t color)      {
-  renderDiamondPulse(sIdx, color);
+void anim_Ripple(int sIdx, uint32_t color)      {
+  renderRipple(sIdx, color);
 }
 void anim_StarFill(int sIdx, uint32_t color)     {
   renderStarFillPulse(sIdx, color);
 }
-void anim_Scan(int sIdx, uint32_t color)         {
-  renderScanningAura(sIdx, color);
+void anim_Sequence(int sIdx, uint32_t color)    {
+  renderSequence(sIdx, color);
+}
+void anim_SeqPulse(int sIdx, uint32_t color)    {
+  renderSeqPulse(sIdx, color);
 }
 void anim_ContOrganic(int sIdx, uint32_t color)  {
-  renderContinuousOrganicTurn(sIdx, color, 10.0);
+  renderContinuousOrganicTurn(sIdx, color);
 }
 void anim_ContOrganic2(int sIdx, uint32_t color) {
   renderContinuousOrganicTurn2(sIdx, color);
 }
-void anim_Radar(int sIdx, uint32_t color)        {
-  renderRadarTurnCalculated(sIdx, color, (unsigned long)turnAnimSpeed, 3.0, 3.0);
+void anim_HalfAlt(int sIdx, uint32_t color)     {
+  renderHalfAlternateTurn(sIdx, color);
 }
 void anim_FillPulse(int sIdx, uint32_t color)    {
   renderColumnFillPulse(sIdx, color);
@@ -243,12 +238,13 @@ struct TurnAnimDef {
 };
 
 const TurnAnimDef turnAnimations[] = {
-  { anim_Diamond     },
+  { anim_Ripple      },
   { anim_StarFill    },
-  { anim_Scan        },
+  { anim_Sequence    },
+  { anim_SeqPulse    },
   { anim_ContOrganic },
   { anim_ContOrganic2},
-  { anim_Radar       },
+  { anim_HalfAlt     },
   { anim_FillPulse   },
   { anim_Wipe        },
 };
@@ -256,12 +252,73 @@ const int TURN_ANIM_COUNT = sizeof(turnAnimations) / sizeof(TurnAnimDef);
 
 
 const char* turnAnimLabels[] = {
-  "DIAMOND", "STAR", "SCAN",
-  "CONT.ORG", "CONT.ORG2", "RADAR", "FILLPULS", "WIPE"
+  "RIPPLE", "STAR", "SEQUENCE", "SEQ PULSE",
+  "CONT.ORG", "CONT.ORG2", "HALF ALT", "FILLPULS", "WIPE"
 };
 
 const char* turnPosUnderlayLabels[] = { "OFF", "ON" };
 const int   TURN_POS_UNDERLAY_COUNT = 2;
+
+// =========================================================================
+// --- REJESTR ANIMACJI POZYCYJNYCH (LIGHTS ON / OFF) ---
+// =========================================================================
+
+typedef void (*PosAnimFunc)(int stripIdx, uint8_t progress255, uint32_t color, bool filling);
+
+void renderOrganicTurn(int sIdx, uint8_t progress255, uint32_t color);
+void renderPosZipper(int sIdx, uint8_t progress255, uint32_t color);
+void renderPosWipe(int sIdx, uint8_t progress255, uint32_t color, bool filling);
+
+void posAnim_Organic(int sIdx, uint8_t p, uint32_t color, bool filling) {
+  renderOrganicTurn(sIdx, filling ? p : (uint8_t)(255 - p), color);
+}
+void posAnim_Zipper(int sIdx, uint8_t p, uint32_t color, bool filling) {
+  renderPosZipper(sIdx, filling ? p : (uint8_t)(255 - p), color);
+}
+void posAnim_Wipe(int sIdx, uint8_t p, uint32_t color, bool filling) {
+  renderPosWipe(sIdx, p, color, filling);
+}
+
+struct PosAnimDef {
+  PosAnimFunc     func;
+  unsigned long   durationOnMs;
+  unsigned long   durationOffMs;
+};
+
+static const unsigned long POS_WIPE_MS_MID   = 500;
+static const unsigned long POS_WIPE_MS_GAP   = 0;
+static const unsigned long POS_WIPE_MS_EDGE  = 800;
+static const unsigned long POS_WIPE_MS_TOTAL = POS_WIPE_MS_MID + POS_WIPE_MS_GAP + POS_WIPE_MS_EDGE;
+
+const PosAnimDef posAnimations[] = {
+  { posAnim_Organic,   1500,  600 },
+  { posAnim_Zipper,    1500,  1000 },
+  { posAnim_Wipe,      POS_WIPE_MS_TOTAL, POS_WIPE_MS_TOTAL },
+};
+const int POS_ANIM_COUNT = sizeof(posAnimations) / sizeof(PosAnimDef);
+const int POS_ANIM_MENU_COUNT = POS_ANIM_COUNT * 2;
+
+const char* posAnimLabels[] = {
+  "ORGANIC ON",  "ORGANIC OFF",
+  "ZIPPER ON",   "ZIPPER OFF",
+  "WIPE ON",     "WIPE OFF",
+};
+
+static void syncPosAnimIdxFromMenu() {
+  posAnimIdx = constrain(posAnimMenuIdx / 2, 0, POS_ANIM_COUNT - 1);
+}
+
+static void syncPosAnimMenuFromEeprom() {
+  posAnimMenuIdx = constrain(posAnimIdx, 0, POS_ANIM_COUNT - 1) * 2;
+}
+
+static unsigned long posAnimDurationOn(int idx) {
+  return posAnimations[constrain(idx, 0, POS_ANIM_COUNT - 1)].durationOnMs;
+}
+
+static unsigned long posAnimDurationOff(int idx) {
+  return posAnimations[constrain(idx, 0, POS_ANIM_COUNT - 1)].durationOffMs;
+}
 
 // Forward declarations akcji menu
 void menuActionBack();
@@ -281,6 +338,7 @@ const char menuLbl_turn_anim[]      PROGMEM = "TURN ANIMATION";
 const char menuLbl_turn_speed[]     PROGMEM = "TURN SPEED MS";
 const char menuLbl_pos_bright[]     PROGMEM = "POSITION BRIGHTNESS";
 const char menuLbl_pos_color[]      PROGMEM = "POSITION COLOR";
+const char menuLbl_pos_anim[]       PROGMEM = "POSITION ANIMATION";
 const char menuLbl_flasher_to[]     PROGMEM = "FLASHER TIMEOUT MS";
 const char menuLbl_save_set[]       PROGMEM = "SAVE SETTINGS";
 const char menuLbl_reset_def[]      PROGMEM = "RESET DEFAULT";
@@ -321,6 +379,7 @@ const MenuItem configMenu[] PROGMEM = {
   { menuLbl_turn_speed,    menuLbl_turn,     menuLbl_speed_ms,   MENU_INT_RANGE,    200, 2000, &turnAnimSpeed, NULL,                   NULL,            0 },
   { menuLbl_pos_bright,    menuLbl_position, menuLbl_brightness, MENU_INT_RANGE,    0, 100,  &brightLights,   NULL,                   NULL,            0 },
   { menuLbl_pos_color,     menuLbl_position, menuLbl_color,      MENU_ENUM,         0, 0,    &colorLightsIdx, NULL,                   colorEnumLabels, COLOR_ENUM_COUNT },
+  { menuLbl_pos_anim,      menuLbl_position, menuLbl_animation,  MENU_ENUM,         0, 0,    &posAnimMenuIdx, NULL,                   posAnimLabels,   POS_ANIM_MENU_COUNT },
   { menuLbl_flasher_to,    menuLbl_flasher,  menuLbl_timeout_ms, MENU_INT_RANGE,    100, 2000, &turnTimeout,  NULL,                   NULL,            0 },
   { menuLbl_save_set,      menuLbl_save,     menuLbl_save_q,     MENU_YESNO,        0, 0,    NULL,            menuActionSave,         NULL,            0 },
   { menuLbl_reset_def,     menuLbl_reset,    menuLbl_reset_q,    MENU_YESNO,        0, 0,    NULL,            menuActionResetDefault, NULL,            0 },
@@ -344,6 +403,14 @@ MenuMode lastMenuMode = NAVIGATE;
 
 bool menuSaveAckActive = false;
 unsigned long menuSaveAckEndMs = 0;
+
+static unsigned long posAnimPreviewStartMs = 0;
+static int           posAnimPreviewLastIdx = -1;
+
+static void posAnimPreviewRestart(unsigned long now) {
+  posAnimPreviewStartMs = now;
+  posAnimPreviewLastIdx = posAnimMenuIdx;
+}
 
 // --- STAN YESNO ---
 bool pendingYesNo   = false;
@@ -383,6 +450,11 @@ void loadSettings() {
     s.brightLights   = snapPercentStep5(constrain(percentFromStoredLinearNeo((uint8_t)constrain(s.brightLights, 0, 255)), 0, 100));
     s.magic          = SETTINGS_MAGIC;
     s.turnPosUnderlay = 1;
+    s.posAnimIdx     = 0;
+    EEPROM.put(0, s);
+  } else if (s.magic == 0xAB) {
+    s.magic      = SETTINGS_MAGIC;
+    s.posAnimIdx = 0;
     EEPROM.put(0, s);
   } else if (s.magic != SETTINGS_MAGIC) {
     memcpy_P(&s, &DEFAULT_SETTINGS, sizeof(Settings));
@@ -402,6 +474,8 @@ void loadSettings() {
   turnAnimIdx    = constrain(s.turnAnimIdx, 0, TURN_ANIM_COUNT - 1);
   turnAnimSpeed  = constrain(s.turnAnimSpeed, 200, 2000);
   turnPosUnderlay = constrain(s.turnPosUnderlay, 0, 1);
+  posAnimIdx     = constrain(s.posAnimIdx, 0, POS_ANIM_COUNT - 1);
+  syncPosAnimMenuFromEeprom();
 }
 
 
@@ -419,6 +493,7 @@ Settings currentSettings() {
   s.turnAnimIdx    = turnAnimIdx;
   s.turnAnimSpeed  = turnAnimSpeed;
   s.turnPosUnderlay = turnPosUnderlay;
+  s.posAnimIdx     = posAnimIdx;
   return s;
 }
 
@@ -447,6 +522,8 @@ void menuActionResetDefault() {
   turnAnimIdx    = def.turnAnimIdx;
   turnAnimSpeed  = def.turnAnimSpeed;
   turnPosUnderlay = def.turnPosUnderlay;
+  posAnimIdx     = def.posAnimIdx;
+  syncPosAnimMenuFromEeprom();
   syncColors();
 }
 
@@ -486,14 +563,14 @@ static uint32_t scaleRgbBrightness(uint32_t color, int bright) {
   return stripArray[0].Color((uint8_t)r, (uint8_t)g, (uint8_t)b);
 }
 
-// Odtwarza wcześniejsze: Color(rM*heat,...) + jasność kierunku z neoFromPercent(brightTurn), strip = 255.
-static uint32_t turnLedColor(uint8_t rM, uint8_t gM, uint8_t bM, float heat) {
-  int bt = (int)neoFromPercent(brightTurn);
-  float e = constrain(heat, 0.0f, 1.0f) * (float)bt / 255.0f;
+// heat255: 0…255; jasność kierunku z neoFromPercent(brightTurn), strip = 255.
+static uint32_t turnLedColor(uint8_t rM, uint8_t gM, uint8_t bM, uint8_t heat255) {
+  uint8_t bt = neoFromPercent(brightTurn);
+  uint16_t e = ((uint16_t)heat255 * bt) / 255U;
   return stripArray[0].Color(
-           constrain((int)((float)rM * e + 0.5f), 0, 255),
-           constrain((int)((float)gM * e + 0.5f), 0, 255),
-           constrain((int)((float)bM * e + 0.5f), 0, 255));
+           (uint8_t)(((uint16_t)rM * e) / 255U),
+           (uint8_t)(((uint16_t)gM * e) / 255U),
+           (uint8_t)(((uint16_t)bM * e) / 255U));
 }
 
 enum VehicleState { IDLE, TURN_LEFT, TURN_RIGHT, HAZARD, BRAKING, DEMO, ANIMATING_LIGHTS_ON, ANIMATING_LIGHTS_OFF };
@@ -598,50 +675,184 @@ static void renderLedCheckDiag(unsigned long now) {
 // --- SILNIKI RENDERUJĄCE ---
 // =========================================================================
 
-void renderOrganicTurn(int sIdx, float progress, uint32_t color, float ghosting) {
+static uint32_t posHeatPixel(int sIdx, byte rM, byte gM, byte bM, uint8_t heat255) {
+  return stripArray[sIdx].Color(
+    (uint8_t)(((uint16_t)rM * heat255) / 255U),
+    (uint8_t)(((uint16_t)gM * heat255) / 255U),
+    (uint8_t)(((uint16_t)bM * heat255) / 255U));
+}
+
+/** Wypełnienie kolumnowe jak CONT.ORG2 — jasność z neoFromPercent(brightLights) na stripie. */
+void renderOrganicTurn(int sIdx, uint8_t progress255, uint32_t color) {
   byte rM = (color >> 16) & 0xFF; byte gM = (color >> 8) & 0xFF; byte bM = color & 0xFF;
-  const float colStep = 0.7f / (float)(TURN_COLS - 1);  // 0.1 przy 8 kol.; skaluje się z TURN_COLS
+  // colStep ≈ 0.7/(TURN_COLS−1) w skali 255 → 178/15 na kolumnę
   for (int c = 0; c < TURN_COLS; c++) {
-    float colProg = constrain((progress - (c * colStep)) * 2.5, 0.0, 1.0);
+    int delta = (int)progress255 - (int)((178U * (unsigned)c) / (TURN_COLS - 1));
+    uint8_t colProg = (delta <= 0) ? 0 : (uint8_t)min(255, (delta * 5) >> 1);
     if (colProg > 0) {
       for (int r = 0; r < TURN_ROWS; r++) {
-        float heat = constrain(colProg * 1.5 - (abs(r - 3.5) * 0.2), 0.0, 1.0);
-        if (heat > 0.02)
-          stripArray[sIdx].setPixelColor(getMappedPixel(sIdx, c, r), stripArray[sIdx].Color(rM * heat, gM * heat, bM * heat));
-
+        uint8_t rowHalf = rowHalfDist255(r, TURN_CENTER_Y);
+        int heat = ((int)colProg * 3 >> 1) - ((int)rowHalf * 51 >> 1);
+        uint8_t heat255 = (heat <= 0) ? 0 : (uint8_t)min(255, heat);
+        if (heat255 > HEAT_MIN_VISIBLE)
+          stripArray[sIdx].setPixelColor(getMappedPixel(sIdx, c, r), posHeatPixel(sIdx, rM, gM, bM, heat255));
       }
     }
   }
 }
 
-// Wszystkie funkcje poniżej używają globalnego turnAnimSpeed zamiast lokalnych stałych.
+// --- ZIPPER: równy odstęp startów + rosnący czas wypełnienia per kolumna ---
+static const uint8_t ZIPPER_STAGGER255  = 4;   // odstęp startów kolejnych kolumn (0…255)
+static const uint8_t ZIPPER_FILL_MIN255 = 12;  // czas wypełnienia kolumny 0
+static const uint8_t ZIPPER_FILL_MAX255 = 255U - (uint8_t)(TURN_COLS - 1) * ZIPPER_STAGGER255;
 
-void renderDiamondPulse(int sIdx, uint32_t color) {
+static uint16_t zipperColStart255(int col) {
+  return (uint16_t)col * ZIPPER_STAGGER255;
+}
+
+static uint8_t zipperColDur255(int col) {
+  if (TURN_COLS <= 1) return ZIPPER_FILL_MAX255;
+  return (uint8_t)(ZIPPER_FILL_MIN255
+    + ((uint16_t)(ZIPPER_FILL_MAX255 - ZIPPER_FILL_MIN255) * col) / (TURN_COLS - 1));
+}
+
+/** Postęp wypełnienia kolumny — start co ZIPPER_STAGGER255, czas rośnie z numerem kolumny. */
+static uint8_t zipperColFill255(uint8_t progress255, int col) {
+  const uint16_t colStart = zipperColStart255(col);
+  const uint8_t  colDur   = zipperColDur255(col);
+  const uint16_t colEnd   = colStart + colDur;
+  if (progress255 <= colStart) return 0;
+  if (progress255 >= colEnd) return 255;
+  return (uint8_t)(((uint16_t)(progress255 - colStart) * 255U) / colDur);
+}
+
+/** W kolumnie: jednocześnie od góry (row 0) i od dołu (row 7) — spotkanie w środku. */
+static uint8_t zipperRowHeat255(int row, uint8_t colFill255) {
+  if (colFill255 == 0) return 0;
+  if (colFill255 >= 255) return 255;
+  const int edgeOrder = min(row, TURN_ROWS - 1 - row);
+  const int ringCount = TURN_ROWS / 2;
+  uint16_t rowStart = ((uint16_t)edgeOrder * 255U) / ringCount;
+  uint16_t rowEnd   = ((uint16_t)(edgeOrder + 1) * 255U) / ringCount;
+  if (colFill255 <= rowStart) return 0;
+  if (colFill255 >= rowEnd) return 255;
+  return (uint8_t)(((uint16_t)(colFill255 - rowStart) * 255U) / (rowEnd - rowStart));
+}
+
+/** ZIPPER: kolumny 0→15; w każdej od góry i dołu; stały stagger, fill rośnie z kol. */
+void renderPosZipper(int sIdx, uint8_t progress255, uint32_t color) {
   byte rM = (color >> 16) & 0xFF, gM = (color >> 8) & 0xFF, bM = color & 0xFF;
 
+  for (int col = 0; col < TURN_COLS; col++) {
+    uint8_t colFill = easeOut255(zipperColFill255(progress255, col));
+    if (colFill == 0) continue;
+    for (int row = 0; row < TURN_ROWS; row++) {
+      uint8_t heat255 = zipperRowHeat255(row, colFill);
+      if (heat255 > HEAT_MIN_VISIBLE)
+        stripArray[sIdx].setPixelColor(getMappedPixel(sIdx, col, row),
+                                       posHeatPixel(sIdx, rM, gM, bM, heat255));
+    }
+  }
+}
 
+void renderPosWipe(int sIdx, uint8_t progress255, uint32_t color, bool filling) {
+  byte rM = (color >> 16) & 0xFF, gM = (color >> 8) & 0xFF, bM = color & 0xFF;
+  uint32_t px = stripArray[sIdx].Color(rM, gM, bM);
 
+  const uint8_t tMidEnd    = (uint8_t)((POS_WIPE_MS_MID * 255UL) / POS_WIPE_MS_TOTAL);
+  const uint8_t tEdgeStart = (uint8_t)(((POS_WIPE_MS_MID + POS_WIPE_MS_GAP) * 255UL) / POS_WIPE_MS_TOTAL);
 
+  for (int row = 0; row < TURN_ROWS; row++) {
+    const bool midRow  = (row >= 2 && row <= 5);
+    const bool edgeRow = (row <= 1 || row >= 6);
+    if (!midRow && !edgeRow) continue;
 
-  float globalProgress = (float)(millis() % (unsigned long)turnAnimSpeed) / turnAnimSpeed;
+    for (int col = 0; col < TURN_COLS; col++) {
+      bool on = false;
 
-  float centerX = TURN_CENTER_X, centerY = TURN_CENTER_Y, maxDist = TURN_MAX_DIST;
+      if (midRow) {
+        if (filling) {
+          if (progress255 >= tMidEnd)
+            on = true;
+          else {
+            uint8_t p = easeOut255((uint8_t)(((uint16_t)progress255 * 255U) / tMidEnd));
+            on = (col >= (int)((255U - p) * TURN_COLS / 255U));
+          }
+        } else {
+          if (progress255 >= tMidEnd)
+            on = false;
+          else {
+            uint8_t p = easeOut255((uint8_t)(((uint16_t)progress255 * 255U) / tMidEnd));
+            on = (col >= (int)((uint16_t)p * TURN_COLS / 255U));
+          }
+        }
+      } else {
+        if (filling) {
+          if (progress255 >= tEdgeStart) {
+            uint8_t p = easeOut255((uint8_t)(((uint16_t)(progress255 - tEdgeStart) * 255U)
+                                  / (255 - tEdgeStart)));
+            on = (col < (int)((uint16_t)p * TURN_COLS / 255U));
+          }
+        } else {
+          if (progress255 < tEdgeStart)
+            on = true;
+          else {
+            uint8_t p = easeOut255((uint8_t)(((uint16_t)(progress255 - tEdgeStart) * 255U)
+                                  / (255 - tEdgeStart)));
+            on = (col >= (int)((uint16_t)p * TURN_COLS / 255U));
+          }
+        }
+      }
+
+      if (on)
+        stripArray[sIdx].setPixelColor(getMappedPixel(sIdx, col, row), px);
+    }
+  }
+}
+
+// Animacje TURN poniżej — RIPPLE: turnAnimSpeed = czas przejścia jednego pierścienia przez matrycę.
+
+// --- RIPPLE: pierścienie wygaszenia od środka ---
+static const uint8_t RIPPLE_RING_WIDTH10   = 48;  // grubość pierścienia [0.1 px]
+static const uint8_t RIPPLE_RING_SPACING10 = 80;  // odstęp kolejnego od poprzedniego [0.1 px]
+
+void renderRipple(int sIdx, uint32_t color) {
+  byte rM = (color >> 16) & 0xFF, gM = (color >> 8) & 0xFF, bM = color & 0xFF;
+
+  const int cx10 = (TURN_COLS - 1) * 5;
+  const int cy10 = (TURN_ROWS - 1) * 5;
+
+  const unsigned long maxDist10 = (unsigned long)TURN_MAX_DIST10 + 5U;
+  unsigned long msPerUnit10 = (unsigned long)turnAnimSpeed / maxDist10;
+  if (msPerUnit10 == 0) msPerUnit10 = 1;
+
+  const unsigned long spawnMs = (unsigned long)RIPPLE_RING_SPACING10 * msPerUnit10;
+  const int ringCount = (int)(maxDist10 / RIPPLE_RING_SPACING10) + 2;
+  const unsigned long cycleMs = (unsigned long)ringCount * spawnMs + (unsigned long)turnAnimSpeed;
+  const unsigned long t = millis() % cycleMs;
 
   for (int c = 0; c < TURN_COLS; c++) {
     for (int r = 0; r < TURN_ROWS; r++) {
-      float dist = sqrt(pow(c - centerX, 2) + pow(r - centerY, 2));
+      int dx10 = c * 10 - cx10;
+      int dy10 = r * 10 - cy10;
+      uint8_t dist10 = (uint8_t)isqrt16((uint16_t)(dx10 * dx10 + dy10 * dy10));
 
-      float waveFront = globalProgress * 1.4;
-      float heat = constrain(1.0 - abs(dist / maxDist - waveFront) / 0.4, 0.0, 1.0);
+      uint8_t heat255 = 255;
+      for (int k = 0; k <= ringCount; k++) {
+        unsigned long tk = (unsigned long)k * spawnMs;
+        if (t < tk) break;
 
-      if (globalProgress > 0.7) heat *= (1.0 - (globalProgress - 0.7) * 3.33);
+        unsigned long ringR10 = (t - tk) / msPerUnit10;
+        if (ringR10 > maxDist10 + RIPPLE_RING_WIDTH10) continue;
 
-      if (heat > 0.01)
+        int delta = iabs((int)dist10 - (int)ringR10);
+        if (delta >= (int)RIPPLE_RING_WIDTH10) continue;
 
+        uint8_t dim = (uint8_t)(((int)RIPPLE_RING_WIDTH10 - delta) * 255 / RIPPLE_RING_WIDTH10);
+        heat255 = mul255(heat255, (uint8_t)(255 - dim));
+      }
 
-        stripArray[sIdx].setPixelColor(getMappedPixel(sIdx, c, r), turnLedColor(rM, gM, bM, heat));
-
-
+      stripArray[sIdx].setPixelColor(getMappedPixel(sIdx, c, r), turnLedColor(rM, gM, bM, heat255));
     }
   }
 }
@@ -649,110 +860,223 @@ void renderDiamondPulse(int sIdx, uint32_t color) {
 void renderStarFillPulse(int sIdx, uint32_t color) {
   byte rM = (color >> 16) & 0xFF, gM = (color >> 8) & 0xFF, bM = color & 0xFF;
 
+  unsigned long tAnim = millis() % (unsigned long)turnAnimSpeed;
+  uint8_t phase = animPhase256(tAnim, (unsigned long)turnAnimSpeed);
+  uint8_t growth8 = sinHalfLut255(phase);
+  uint8_t currentRadius10 = (uint8_t)(((uint16_t)growth8 * TURN_MAX_DIST10) / 127U);
 
+  // Centrum (7.5, 3.5) — współrzędne ×10; isqrt = odległość euklidesowa ×10
+  const int cx10 = (TURN_COLS - 1) * 5;
+  const int cy10 = (TURN_ROWS - 1) * 5;
 
+  for (int c = -1; c < TURN_COLS; c++) {
+    for (int r = 0; r < TURN_ROWS; r++) {
+      int dx10 = c * 10 - cx10;
+      int dy10 = r * 10 - cy10;
+      uint8_t dist10 = (uint8_t)isqrt16((uint16_t)(dx10 * dx10 + dy10 * dy10));
 
+      int d10 = (int)currentRadius10 - (int)dist10;
+      // heat = (d / 0.8 + 0.5) × 255,  d[pk] = d10 / 10
+      int h = d10 * 255 / 8 + 128;
+      uint8_t heat255 = (h <= 0) ? 0 : (uint8_t)min(255, h);
 
-  float globalProgress = (float)(millis() % (unsigned long)turnAnimSpeed) / turnAnimSpeed;
-  float growth = sin(globalProgress * PI);
+      if (heat255 > HEAT_MIN_VISIBLE)
+        stripArray[sIdx].setPixelColor(getMappedPixel(sIdx, c, r), turnLedColor(rM, gM, bM, heat255));
+    }
+  }
+}
 
-  float centerX = TURN_CENTER_X, centerY = TURN_CENTER_Y, maxDist = TURN_MAX_DIST;
+// --- SEQUENCE: 3 sekcje pionowe, wypełnienie od środka, fadeOut 2× dłuższy niż fill ---
+// Cykl = turnAnimSpeed ms → fill = T/5, fade = 2·T/5; sekcje przesunięte o fill.
+// sec0: [fill][----fade----]  sec1:      [fill][----fade----]  sec2:           [fill][----fade----]
 
-  float currentRadius = growth * maxDist;
+static inline int seqSecColStart(int sec) {
+  return (sec * TURN_COLS) / 3;
+}
+
+static inline int seqSecColEnd(int sec) {
+  return ((sec + 1) * TURN_COLS) / 3;
+}
+
+/** Wypełnienie od środka — płynny wzrost bez twardego progu (brak mrugnięcia środka). */
+static uint8_t seqRowFillHeat(int row, uint8_t fillP255) {
+  if (fillP255 >= 255) return 255;
+  if (fillP255 == 0) return 0;
+  if (fillP255 >= 220) return 255;  // jednolita pełna jasność przed fadeOut
+  uint8_t dHalf = rowHalfDist255(row, TURN_CENTER_Y);
+  // Środek jaśniejszy, brzegi ciemniejsze; całość skalowana fillP — bez skoku 0→on
+  uint8_t rowFull = (uint8_t)max(0, 255 - (int)dHalf * 14);
+  return mul255(rowFull, fillP255);
+}
+
+/** Jednolite wygaszenie jasności całej sekcji (nie odwrócenie fill). fadeP255: 0…255. */
+static uint8_t seqFadeLevel(uint8_t fadeP255) {
+  return (uint8_t)(255 - fadeP255);
+}
+
+/** Jasność piksela w sekcji sec (0…2) w chwili tMs od początku cyklu. */
+static uint8_t seqSectionHeat(int sec, int row, unsigned long tMs) {
+  const unsigned long fillMs = (unsigned long)turnAnimSpeed / 5UL;
+  const unsigned long fadeMs = fillMs * 2UL;
+  const unsigned long fillStart = (unsigned long)sec * fillMs;
+  const unsigned long fillEnd   = fillStart + fillMs;
+  const unsigned long fadeEnd   = fillEnd + fadeMs;
+
+  if (tMs < fillStart) return 0;
+  if (tMs < fillEnd) {
+    uint8_t p = (uint8_t)(((tMs - fillStart) * 255UL) / fillMs);
+    return seqRowFillHeat(row, p);
+  }
+  if (tMs < fadeEnd) {
+    uint8_t p = (uint8_t)(((tMs - fillEnd) * 255UL) / fadeMs);
+    return seqFadeLevel(p);
+  }
+  return 0;
+}
+
+void renderSequence(int sIdx, uint32_t color) {
+  byte rM = (color >> 16) & 0xFF, gM = (color >> 8) & 0xFF, bM = color & 0xFF;
+  const unsigned long tMs = millis() % (unsigned long)turnAnimSpeed;
+
+  for (int sec = 0; sec < 3; sec++) {
+    const int col0 = seqSecColStart(sec);
+    const int col1 = seqSecColEnd(sec);
+    for (int col = col0; col < col1; col++) {
+      for (int row = 0; row < TURN_ROWS; row++) {
+        uint8_t heat255 = seqSectionHeat(sec, row, tMs);
+        if (heat255 > HEAT_MIN_VISIBLE)
+          stripArray[sIdx].setPixelColor(getMappedPixel(sIdx, col, row),
+                                         turnLedColor(rM, gM, bM, heat255));
+      }
+    }
+  }
+}
+
+// --- SEQ PULSE: 3 sekcje pionowe, wypełnienie od środka i zwrotne zamknięcie do zera ---
+// Cykl = turnAnimSpeed ms → każda sekcja: fill = T/6, collapse = T/6; sekcje kolejno bez nakładania.
+
+/** Jasność piksela w sekcji sec (0…2) — expand od środka, potem ten sam profil wstecz. */
+static uint8_t seqPulseSectionHeat(int sec, int row, unsigned long tMs) {
+  const unsigned long secDur  = (unsigned long)turnAnimSpeed / 3UL;
+  const unsigned long fillMs  = secDur / 2UL;
+  const unsigned long secStart = (unsigned long)sec * secDur;
+  const unsigned long fillEnd  = secStart + fillMs;
+  const unsigned long secEnd   = secStart + secDur;
+
+  if (tMs < secStart || fillMs == 0) return 0;
+  if (tMs < fillEnd) {
+    uint8_t p = (uint8_t)(((tMs - secStart) * 255UL) / fillMs);
+    return seqRowFillHeat(row, p);
+  }
+  if (tMs < secEnd) {
+    uint8_t p = (uint8_t)(((tMs - fillEnd) * 255UL) / fillMs);
+    return seqRowFillHeat(row, (uint8_t)(255 - p));
+  }
+  return 0;
+}
+
+void renderSeqPulse(int sIdx, uint32_t color) {
+  byte rM = (color >> 16) & 0xFF, gM = (color >> 8) & 0xFF, bM = color & 0xFF;
+  const unsigned long tMs = millis() % (unsigned long)turnAnimSpeed;
+
+  for (int sec = 0; sec < 3; sec++) {
+    const int col0 = seqSecColStart(sec);
+    const int col1 = seqSecColEnd(sec);
+    for (int col = col0; col < col1; col++) {
+      for (int row = 0; row < TURN_ROWS; row++) {
+        uint8_t heat255 = seqPulseSectionHeat(sec, row, tMs);
+        if (heat255 > HEAT_MIN_VISIBLE)
+          stripArray[sIdx].setPixelColor(getMappedPixel(sIdx, col, row),
+                                         turnLedColor(rM, gM, bM, heat255));
+      }
+    }
+  }
+}
+
+static uint8_t halfAltFadeLevel(uint8_t t255, uint8_t fadeDur255, uint8_t overlap255, bool rising) {
+  const uint8_t start = rising ? (uint8_t)(((uint16_t)fadeDur255 * (255U - overlap255)) / 255U) : 0;
+  const uint8_t end   = rising ? (uint8_t)(((uint16_t)fadeDur255 * (510U - overlap255)) / 255U) : fadeDur255;
+  if (t255 <= start) return rising ? 0 : 255;
+  if (t255 >= end)   return rising ? 255 : 0;
+  uint8_t p = (uint8_t)(((uint16_t)(t255 - start) * 255U) / (end - start));
+  return rising ? easeOut255(p) : (uint8_t)(255 - easeOut255(p));
+}
+
+void renderHalfAlternateTurn(int sIdx, uint32_t color) {
+  byte rM = (color >> 16) & 0xFF, gM = (color >> 8) & 0xFF, bM = color & 0xFF;
+
+  static const uint8_t HALF_FADE_FR = 115;
+  static const uint8_t HALF_OVERLAP = 46;
+
+  uint8_t cycle255 = animPhase256(millis() % (unsigned long)turnAnimSpeed,
+                                   (unsigned long)turnAnimSpeed);
+  uint8_t halfT = (cycle255 < 128) ? (uint8_t)(cycle255 * 2U) : (uint8_t)((cycle255 - 128) * 2U);
+  bool upperRising = (cycle255 < 128);
+
+  uint8_t upperMult = upperRising
+                    ? halfAltFadeLevel(halfT, HALF_FADE_FR, HALF_OVERLAP, true)
+                    : halfAltFadeLevel(halfT, HALF_FADE_FR, HALF_OVERLAP, false);
+  uint8_t lowerMult = upperRising
+                    ? halfAltFadeLevel(halfT, HALF_FADE_FR, HALF_OVERLAP, false)
+                    : halfAltFadeLevel(halfT, HALF_FADE_FR, HALF_OVERLAP, true);
+
+  const int midRow = TURN_ROWS / 2;
+  for (int col = 0; col < TURN_COLS; col++) {
+    for (int row = 0; row < TURN_ROWS; row++) {
+      uint8_t mult255 = (row < midRow) ? upperMult : lowerMult;
+      if (mult255 > HEAT_MIN_VISIBLE)
+        stripArray[sIdx].setPixelColor(getMappedPixel(sIdx, col, row),
+                                       turnLedColor(rM, gM, bM, mult255));
+    }
+  }
+}
+
+void renderContinuousOrganicTurn(int sIdx, uint32_t color) {
+  static const int CONT_ORG_SOURCE_COL  = -3;
+  static const int CONT_ORG_TRAVEL_DIST = 21;
+  static const uint8_t CONT_ORG_RING_W  = 2;    // ≈1.4 px Manhattan
+  static const uint8_t CONT_ORG_GHOST   = 8;
+  static const uint8_t CONT_ORG_PULSE   = 16;
+
+  byte rM = (color >> 16) & 0xFF, gM = (color >> 8) & 0xFF, bM = color & 0xFF;
+  unsigned long msPerUnit = (unsigned long)turnAnimSpeed / (unsigned long)CONT_ORG_TRAVEL_DIST;
+  if (msPerUnit == 0) msPerUnit = 1;
+  uint8_t rRem = (uint8_t)((millis() / msPerUnit) % CONT_ORG_PULSE);
+
+  uint8_t farDist = pixelDistManhattan(TURN_COLS - 1, TURN_ROWS - 1,
+                                       CONT_ORG_SOURCE_COL, TURN_CENTER_Y);
+  uint8_t maxDist = farDist + CONT_ORG_RING_W + CONT_ORG_GHOST;
+  int pulsesOnScreen = (int)maxDist / CONT_ORG_PULSE + 2;
 
   for (int c = 0; c < TURN_COLS; c++) {
     for (int r = 0; r < TURN_ROWS; r++) {
-      float dist = sqrt(pow(c - centerX, 2) + pow(r - centerY, 2));
+      uint8_t dist = pixelDistManhattan(c, r, CONT_ORG_SOURCE_COL, TURN_CENTER_Y);
+      uint8_t heat255 = 0;
+      for (int k = 0; k < pulsesOnScreen; k++) {
+        uint16_t ringR = (uint16_t)rRem + (uint16_t)k * CONT_ORG_PULSE;
+        if (ringR > maxDist)
+          break;
 
-      float heat = constrain((currentRadius - dist) / 0.8 + 0.5, 0.0, 1.0);
-      if (heat > 0.02)
+        int delta = (int)dist - (int)ringR;
+        if (delta < 0) delta = -delta;
+        if (delta < (int)CONT_ORG_RING_W) {
+          uint8_t u = (uint8_t)(((int)CONT_ORG_RING_W - delta) * 255 / CONT_ORG_RING_W);
+          uint8_t h = smoothFalloff255(u);
+          if (h > heat255)
+            heat255 = h;
+        }
 
-
-        stripArray[sIdx].setPixelColor(getMappedPixel(sIdx, c, r), turnLedColor(rM, gM, bM, heat));
-
-
-    }
-  }
-}
-
-void renderScanningAura(int sIdx, uint32_t color) {
-  byte rM = (color >> 16) & 0xFF, gM = (color >> 8) & 0xFF, bM = color & 0xFF;
-
-
-
-
-
-  float globalProgress = (float)(millis() % (unsigned long)turnAnimSpeed) / turnAnimSpeed;
-  float centerRow = 3.5 + (sin(globalProgress * 2.0 * PI) * 5.0);
-
-
-
-  for (int col = 0; col < TURN_COLS; col++) {
-    for (int row = 0; row < TURN_ROWS; row++) {
-
-      float heat = constrain(1.0 - (abs((float)row - centerRow) / 2.2), 0.0, 1.0);
-      if (heat > 0.02)
-
-
-        stripArray[sIdx].setPixelColor(getMappedPixel(sIdx, col, row), turnLedColor(rM, gM, bM, heat));
-
-
-    }
-  }
-}
-
-void renderRadarTurnCalculated(int sIdx, uint32_t color, unsigned long duration, float headWidth, float tailLength) {
-  byte rM = (color >> 16) & 0xFF, gM = (color >> 8) & 0xFF, bM = color & 0xFF;
-
-
-
-
-  float globalProgress = (float)(millis() % duration) / duration;
-  float waveHead = globalProgress * ((float)TURN_COLS + tailLength);
-
-  for (int col = 0; col < TURN_COLS; col++) {
-    float dist = waveHead - (float)col;
-    float heat = 0.0;
-
-
-    if (dist >= 0 && dist <= headWidth) {
-      heat = 1.0;
-    } else if (dist > headWidth && dist <= (headWidth + tailLength)) {
-
-      heat = pow(constrain(1.0 - ((dist - headWidth) / tailLength), 0.0, 1.0), 1.5);
-
-    }
-
-    if (heat > 0.01) {
-      for (int row = 0; row < TURN_ROWS; row++)
-
-
-        stripArray[sIdx].setPixelColor(getMappedPixel(sIdx, col, row), turnLedColor(rM, gM, bM, heat));
-
-
-    }
-  }
-}
-
-void renderContinuousOrganicTurn(int sIdx, uint32_t color, float ghosting) {
-  byte rM = (color >> 16) & 0xFF, gM = (color >> 8) & 0xFF, bM = color & 0xFF;
-  // turnAnimSpeed = czas trwania fali; przerwa = połowa tego czasu
-  unsigned long waveDur = (unsigned long)turnAnimSpeed;
-  unsigned long waveGap = waveDur / 2;
-  unsigned long cycle   = waveDur + waveGap;
-  for (int c = 0; c < TURN_COLS; c++) {
-    float offset = (float)c * 0.12 * waveDur;
-    unsigned long localTime = (millis() - (unsigned long)offset) % cycle;
-    float progress = (localTime < waveDur) ? (float)localTime / (waveDur / 2.0) : 0;
-    if (progress > 0) {
-      for (int r = 0; r < TURN_ROWS; r++) {
-        float heat = constrain(progress - (abs(r - 3.5) * 0.25), 0.0, 1.0);
-
-        if (heat > 1.0) heat = max(0.0f, 1.0f - (heat - 1.0f) * (2.0f / ghosting));
-        if (heat > 0.02)
-          stripArray[sIdx].setPixelColor(getMappedPixel(sIdx, c, r), turnLedColor(rM, gM, bM, heat));
-
+        int behind = (int)ringR - (int)dist - 1;
+        if (behind > 0 && behind <= (int)CONT_ORG_GHOST) {
+          uint8_t g = (uint8_t)(((int)CONT_ORG_GHOST - behind) * 255 / CONT_ORG_GHOST);
+          g = smoothFalloff255(g);
+          if (g > heat255)
+            heat255 = g;
+        }
       }
+      if (heat255 > HEAT_MIN_VISIBLE)
+        stripArray[sIdx].setPixelColor(getMappedPixel(sIdx, c, r),
+                                       turnLedColor(rM, gM, bM, heat255));
     }
   }
 }
@@ -760,21 +1084,35 @@ void renderContinuousOrganicTurn(int sIdx, uint32_t color, float ghosting) {
 void renderContinuousOrganicTurn2(int sIdx, uint32_t color) {
   byte rM = (color >> 16) & 0xFF, gM = (color >> 8) & 0xFF, bM = color & 0xFF;
 
-  float globalProgress = (float)(millis() % (unsigned long)turnAnimSpeed) / turnAnimSpeed;
-  const float colStep = 0.7f / (float)(TURN_COLS - 1);  // 0.1 przy 8 kol.; skaluje się z TURN_COLS
+  // sweepNorm ≈ 1.5 × turnAnimSpeed (0.7 + 0.4 + margines kolumn)
+  unsigned long sweepMs = ((unsigned long)turnAnimSpeed * 3UL) / 2UL;
+  unsigned long fadeMs  = (unsigned long)turnAnimSpeed / 5UL;
+  unsigned long gapMs   = fadeMs;
+  unsigned long cycleMs = sweepMs + fadeMs + gapMs;
+  unsigned long t = millis() % cycleMs;
+
+  uint8_t fadeMul = 255;
+  if (t >= sweepMs + fadeMs)
+    return;
+  if (t >= sweepMs) {
+    fadeMul = (uint8_t)(255U - ((t - sweepMs) * 255UL / fadeMs));
+    t = sweepMs;
+  }
+
+  uint8_t globalProgress = (uint8_t)min(255UL, (t * 255UL) / (unsigned long)turnAnimSpeed);
 
   for (int c = 0; c < TURN_COLS; c++) {
-    float colProg = constrain((globalProgress - (c * colStep)) * 2.5, 0.0, 1.0);
-
-    if (globalProgress > 0.8) colProg *= (1.0 - (globalProgress - 0.8) * 5.0);
+    int delta = (int)globalProgress - (int)((178U * (unsigned)c) / (TURN_COLS - 1));
+    uint8_t colProg = (delta <= 0) ? 0 : (uint8_t)min(255, (delta * 5) >> 1);
+    colProg = mul255(colProg, fadeMul);
 
     if (colProg > 0) {
       for (int r = 0; r < TURN_ROWS; r++) {
-        float heat = constrain(colProg * 1.5 - (abs(r - 3.5) * 0.2), 0.0, 1.0);
-        if (heat > 0.02)
-
-          stripArray[sIdx].setPixelColor(getMappedPixel(sIdx, c, r), turnLedColor(rM, gM, bM, heat));
-
+        uint8_t rowHalf = rowHalfDist255(r, TURN_CENTER_Y);
+        int heat = ((int)colProg * 3 >> 1) - ((int)rowHalf * 51 >> 1);
+        uint8_t heat255 = (heat <= 0) ? 0 : (uint8_t)min(255, heat);
+        if (heat255 > HEAT_MIN_VISIBLE)
+          stripArray[sIdx].setPixelColor(getMappedPixel(sIdx, c, r), turnLedColor(rM, gM, bM, heat255));
       }
     }
   }
@@ -783,45 +1121,47 @@ void renderContinuousOrganicTurn2(int sIdx, uint32_t color) {
 void renderColumnFillPulse(int sIdx, uint32_t color) {
   byte rM = (color >> 16) & 0xFF, gM = (color >> 8) & 0xFF, bM = color & 0xFF;
 
-  const float fillFrac = 0.3f;  // szybkie wypełnienie 0→15, wolniejsze wygaszanie 15→0
-  float cycle = (float)(millis() % (unsigned long)turnAnimSpeed) / turnAnimSpeed;
-  float edge;
+  const uint8_t fillFrac = 77;  // 0.30 × 255
+  const int edgeSpan = TURN_COLS + 1;  // kolumny −1…15 → 17 kroków
+  uint8_t cycle255 = animPhase256(millis() % (unsigned long)turnAnimSpeed,
+                                  (unsigned long)turnAnimSpeed);
+  int edge10;  // próg ×10: świeci gdy col×10 < edge10
 
-  if (cycle < fillFrac)
-    edge = (cycle / fillFrac) * (float)TURN_COLS;
+  if (cycle255 < fillFrac)
+    edge10 = -10 + (int)((uint16_t)cycle255 * edgeSpan * 10U / fillFrac);
   else
-    edge = (1.0f - (cycle - fillFrac) / (1.0f - fillFrac)) * (float)TURN_COLS;
+    edge10 = -10 + (int)((uint16_t)(255 - cycle255) * edgeSpan * 10U / (255 - fillFrac));
 
   for (int col = 0; col < TURN_COLS; col++) {
-    if ((float)col >= edge) continue;
+    if (col * 10 >= edge10) continue;
     for (int row = 0; row < TURN_ROWS; row++)
-      stripArray[sIdx].setPixelColor(getMappedPixel(sIdx, col, row), turnLedColor(rM, gM, bM, 1.0f));
+      stripArray[sIdx].setPixelColor(getMappedPixel(sIdx, col, row), turnLedColor(rM, gM, bM, 255));
   }
 }
 
 void renderColumnWipe(int sIdx, uint32_t color) {
   byte rM = (color >> 16) & 0xFF, gM = (color >> 8) & 0xFF, bM = color & 0xFF;
 
-  const float tFillEnd = 0.30f;
-  const float tHoldOn  = 0.40f;  // +10% pauza: wszystkie kolumny włączone
-  const float tWipeEnd = 0.90f;  // +50% wygaszanie 0→15
-  float cycle = (float)(millis() % (unsigned long)turnAnimSpeed) / turnAnimSpeed;
+  const uint8_t tFillEnd = 77;   // 0.30 × 255
+  const uint8_t tHoldOn  = 102;  // 0.40 × 255
+  const uint8_t tWipeEnd = 230;  // 0.90 × 255
+  uint8_t cycle255 = animPhase256(millis() % (unsigned long)turnAnimSpeed,
+                                  (unsigned long)turnAnimSpeed);
 
   for (int col = 0; col < TURN_COLS; col++) {
     bool on = false;
-    if (cycle < tFillEnd) {
-      float edge = (cycle / tFillEnd) * (float)TURN_COLS;
-      on = ((float)col < edge);
-    } else if (cycle < tHoldOn) {
+    if (cycle255 < tFillEnd) {
+      int edge = (int)((uint16_t)cycle255 * TURN_COLS / tFillEnd);
+      on = (col < edge);
+    } else if (cycle255 < tHoldOn) {
       on = true;
-    } else if (cycle < tWipeEnd) {
-      float wipeProg = (cycle - tHoldOn) / (tWipeEnd - tHoldOn);
-      float darkEdge = wipeProg * (float)TURN_COLS;
-      on = ((float)col >= darkEdge);
+    } else if (cycle255 < tWipeEnd) {
+      int darkEdge = (int)((uint16_t)(cycle255 - tHoldOn) * TURN_COLS / (tWipeEnd - tHoldOn));
+      on = (col >= darkEdge);
     }
     if (!on) continue;
     for (int row = 0; row < TURN_ROWS; row++)
-      stripArray[sIdx].setPixelColor(getMappedPixel(sIdx, col, row), turnLedColor(rM, gM, bM, 1.0f));
+      stripArray[sIdx].setPixelColor(getMappedPixel(sIdx, col, row), turnLedColor(rM, gM, bM, 255));
   }
 }
 
@@ -867,14 +1207,17 @@ void renderDemoMode() {
      W fade-in (trans >= 2750) masterFade rośnie — bez tego nadal rysowalibyśmy starą scenę,
      więc wizualnie: stara animacja wraca z czerni, dopiero potem skok indeksu w stanie. */
   uint8_t renderScene = demoSceneIdx;
-  float masterFade = 1.0;
+  uint8_t masterFade = 255;
   if (cycleProgress > DEMO_ANIM_MS) {
     unsigned long trans = cycleProgress - DEMO_ANIM_MS;
     if (trans >= 2750)
       renderScene = (uint8_t)((demoSceneIdx + 1) % 4);
-    if (trans < 2250)      masterFade = 1.0 - (trans / 2250.0);
-    else if (trans < 2750) masterFade = 0.0;
-    else                   masterFade = (trans - 2750) / 2250.0;
+    if (trans < 2250)
+      masterFade = (uint8_t)(255U - (trans * 255UL / 2250UL));
+    else if (trans < 2750)
+      masterFade = 0;
+    else
+      masterFade = (uint8_t)((trans - 2750UL) * 255UL / 2250UL);
   }
 
   uint32_t activeCol = pgm_read_dword(&demoColors_PGM[renderScene]);
@@ -885,48 +1228,57 @@ void renderDemoMode() {
     stripArray[s].clear();
 
     if (renderScene == 0) {
-      float speed = cur * 0.002;
+      uint8_t speedPhase = (uint8_t)((cur * 512UL) / 6283UL);
       for (int i = 0; i < NUMPIXELS_TURN; i++) {
         int p = remapStripIndex(s, i);
         if (p >= NUMPIXELS_TURN) continue;
-        float b = ((sin(speed + (i * 0.15)) * 127 + 128) / 255.0) * masterFade;
-        stripArray[s].setPixelColor(p, turnLedColor(rM, gM, bM, constrain(b, 0.0f, 1.0f)));
+        uint8_t phase = speedPhase + (uint8_t)((unsigned)i * 1563U >> 8);
+        uint8_t b = mul255(sinLut256(phase), masterFade);
+        stripArray[s].setPixelColor(p, turnLedColor(rM, gM, bM, b));
       }
 
     } else if (renderScene == 1) {
-      float pulse = sin(cur * 0.0015) * TURN_CENTER_Y + TURN_CENTER_Y;
+      uint8_t phase = (uint8_t)((cur * 256UL) / 4189UL);
+      int pulse = TURN_CENTER_Y + ((int)sinLutSigned(phase) * TURN_CENTER_Y / 127);
       for (int col = 0; col < TURN_COLS; col++)
         for (int row = 0; row < TURN_ROWS; row++) {
-          float heat = constrain(1.0 - (abs(row - pulse) * 0.4), 0.0, 1.0) * masterFade;
-          stripArray[s].setPixelColor(getMappedPixel(s, col, row), turnLedColor(rM, gM, bM, heat));
+          int h = 255 - iabs(row - pulse) * 102;  // ×0.4 ×255
+          uint8_t heat255 = (h <= 0) ? 0 : (uint8_t)min(255, h);
+          heat255 = mul255(heat255, masterFade);
+          stripArray[s].setPixelColor(getMappedPixel(s, col, row), turnLedColor(rM, gM, bM, heat255));
         }
 
     } else if (renderScene == 2) {
-      const float globalSpan = (float)(TURN_COLS * 2 - 1);
-      float waveCenter = sin(cur * 0.001) * (globalSpan * 0.5f) + (globalSpan * 0.5f);
+      const int globalSpan = TURN_COLS * 2 - 1;
+      uint8_t phase = (uint8_t)((cur * 256UL) / 6283UL);
+      int waveCenter = globalSpan / 2 + ((int)sinLutSigned(phase) * globalSpan / 254);
       for (int col = 0; col < TURN_COLS; col++) {
-        float globalCol = (s == STRIP_TURN_LEFT)
-                          ? (float)(TURN_COLS - 1 - col)
-                          : (float)(TURN_COLS + col);
-        float colIntensity = constrain(1.0 - (abs(globalCol - waveCenter) * 0.4), 0.0, 1.0) * masterFade;
-        if (colIntensity > 0.05)
+        int globalCol = (s == STRIP_TURN_LEFT) ? (TURN_COLS - 1 - col) : (TURN_COLS + col);
+        int ci = 255 - iabs(globalCol - waveCenter) * 102;
+        uint8_t colIntensity = (ci <= 0) ? 0 : (uint8_t)min(255, ci);
+        colIntensity = mul255(colIntensity, masterFade);
+        if (colIntensity > 13)
           for (int row = 0; row < TURN_ROWS; row++) {
-            float rowH = constrain(1.0 - (abs(row - TURN_CENTER_Y) * 0.25), 0.0, 1.0) * colIntensity;
+            int rh = 255 - iabs(row - TURN_CENTER_Y) * 64;
+            uint8_t rowH = (rh <= 0) ? 0 : (uint8_t)min(255, rh);
+            rowH = mul255(rowH, colIntensity);
             stripArray[s].setPixelColor(getMappedPixel(s, col, row), turnLedColor(rM, gM, bM, rowH));
           }
       }
 
     } else {
-      const float globalSpan = (float)(TURN_COLS * 2 - 1);
-      float waveCenter = sin(cur * 0.001) * (globalSpan * 0.5f) + (globalSpan * 0.5f);
+      const int globalSpan = TURN_COLS * 2 - 1;
+      uint8_t phase = (uint8_t)((cur * 256UL) / 6283UL);
+      int waveCenter = globalSpan / 2 + ((int)sinLutSigned(phase) * globalSpan / 254);
       for (int col = 0; col < TURN_COLS; col++) {
-        float globalCol = (s == STRIP_TURN_LEFT)
-                          ? (float)(TURN_COLS - 1 - col)
-                          : (float)(TURN_COLS + col);
-        float floorInt = constrain(1.0 - (abs(globalCol - waveCenter) * 0.3), 0.0, 1.0) * masterFade;
-        int headH = (int)(floorInt * (float)(TURN_ROWS - 1));
+        int globalCol = (s == STRIP_TURN_LEFT) ? (TURN_COLS - 1 - col) : (TURN_COLS + col);
+        int fi = 255 - iabs(globalCol - waveCenter) * 77;
+        uint8_t floorInt = (fi <= 0) ? 0 : (uint8_t)min(255, fi);
+        floorInt = mul255(floorInt, masterFade);
+        int headH = (int)((uint16_t)floorInt * (TURN_ROWS - 1) / 255U);
         for (int h = 0; h <= headH; h++)
-          stripArray[s].setPixelColor(getMappedPixel(s, col, (TURN_ROWS - 1) - h), turnLedColor(rM, gM, bM, floorInt));
+          stripArray[s].setPixelColor(getMappedPixel(s, col, (TURN_ROWS - 1) - h),
+                                      turnLedColor(rM, gM, bM, floorInt));
       }
     }
   }
@@ -1065,12 +1417,17 @@ void handleMenu() {
     // INT_RANGE / ENUM: NAVIGATE <-> EDIT
     if (currentMenuMode == NAVIGATE) {
       currentMenuMode = EDIT;
+      if (item.valuePointer == &posAnimMenuIdx) {
+        syncPosAnimIdxFromMenu();
+        posAnimPreviewRestart(millis());
+      }
     } else {
       currentMenuMode = NAVIGATE;
       // Zgaś strips po wyjściu z edycji brightness lub animacji
       if (item.valuePointer == &brightStop || item.valuePointer == &brightTurn ||
           item.valuePointer == &brightLights || item.valuePointer == &turnAnimIdx ||
-          item.valuePointer == &turnAnimSpeed || item.valuePointer == &turnPosUnderlay) {
+          item.valuePointer == &turnAnimSpeed || item.valuePointer == &turnPosUnderlay ||
+          item.valuePointer == &posAnimMenuIdx) {
         for (int i = 0; i < 2; i++) {
           stripArray[i].clear();
           stripArray[i].show();
@@ -1124,10 +1481,16 @@ void handleMenu() {
 
         *(item.valuePointer) = newIdx;
 
+        if (item.valuePointer == &posAnimMenuIdx) {
+          syncPosAnimIdxFromMenu();
+          posAnimPreviewRestart(millis());
+        }
+
         // Live preview: kolor — fill; animacja — renderowanie w loop()
 
 
-        if (item.valuePointer != &turnAnimIdx && item.valuePointer != &turnPosUnderlay) {
+        if (item.valuePointer != &turnAnimIdx && item.valuePointer != &turnPosUnderlay &&
+            item.valuePointer != &posAnimMenuIdx) {
 
 
           syncColors();
@@ -1140,11 +1503,11 @@ void handleMenu() {
             stripArray[s].show();
           }
         }
-        // turnAnimIdx: live preview dzieje się w loop()
+        // turnAnimIdx / posAnimMenuIdx: live preview dzieje się w loop()
 
       } else {
-        // INT_RANGE: krok 5 (jasności co 5 % zgodnie z mapą) lub 10 dla turnAnimSpeed
-        int step_size = (item.valuePointer == &turnAnimSpeed) ? 10 : 5;
+        // INT_RANGE: krok 5 (jasności %) lub 100 (ms: turnAnimSpeed, turnTimeout)
+        int step_size = (item.valuePointer == &turnTimeout || item.valuePointer == &turnAnimSpeed) ? 100 : 5;
         int newValue = *(item.valuePointer) + dir * step_size;
         if (newValue >= item.minVal && newValue <= item.maxVal)
           *(item.valuePointer) = newValue;
@@ -1246,13 +1609,17 @@ static void drawSubmenuScreen(const char* lineSub1, const char* lineSub2,
 }
 
 static void formatMenuIntValue(int* valuePointer, char* buf, size_t bufSize) {
+  (void)bufSize;
   int val = *valuePointer;
   bool isMs = (valuePointer == &turnTimeout || valuePointer == &turnAnimSpeed);
   bool isBrightPct = (valuePointer == &brightStop || valuePointer == &brightTurn
                       || valuePointer == &brightLights);
-  if (isMs) snprintf(buf, bufSize, "%dms", val);
-  else if (isBrightPct) snprintf(buf, bufSize, "%d%%", val);
-  else snprintf(buf, bufSize, "%d", val);
+
+  itoa(val, buf, 10);
+  if (isMs)
+    strcat(buf, "ms");
+  else if (isBrightPct)
+    strcat(buf, "%");
 }
 
 static void drawMenuEditScreen(int menuIdx) {
@@ -1397,16 +1764,53 @@ void setup() {
 
 
 
-void updateOLED(const __FlashStringHelper* status) {
-  static const __FlashStringHelper* lastStatus = NULL;
-  if (status != lastStatus) {
-    oled.clear(); oled.set1X();
+static const int OLED_INPUT_COLS = 21;
 
-    oled.println(F(" STATUS:"));
-    oled.println("");
-    oled.println(status);
-    lastStatus = status;
+static void appendInputCell(char* row, int& pos, bool active, bool topRow) {
+  const bool fill = topRow ? active : !active;
+  row[pos++] = '|';
+  row[pos++] = fill ? '#' : ' ';
+  row[pos++] = fill ? '#' : ' ';
+  row[pos++] = '|';
+}
+
+static void buildInputIndicatorRow(char* row, bool topRow) {
+  static const uint8_t vinMap[4] = { VIN_STOP, VIN_LIGHTS, VIN_LEFT, VIN_RIGHT };
+  int pos = 0;
+  row[pos++] = ' ';
+  for (int i = 0; i < 4; i++) {
+    if (i > 0) row[pos++] = ' ';
+    appendInputCell(row, pos, vinStable[vinMap[i]], topRow);
   }
+  while (pos < OLED_INPUT_COLS) row[pos++] = ' ';
+  row[OLED_INPUT_COLS] = '\0';
+}
+
+static void drawInputStatusScreen() {
+  oled.clear();
+  oled.set1X();
+  oled.println(F(" STOP POSI LEFT RIGH "));
+  oled.println(F("---------------------"));
+  char row[OLED_INPUT_COLS + 1];
+  buildInputIndicatorRow(row, true);
+  oled.println(row);
+  buildInputIndicatorRow(row, false);
+  oled.println(row);
+}
+
+static void updateOLEDInputStatus() {
+  static bool lastVin[VIN_COUNT];
+  static bool initialized = false;
+  bool changed = !initialized;
+  for (int i = 0; i < VIN_COUNT; i++) {
+    if (vinStable[i] != lastVin[i]) {
+      changed = true;
+      lastVin[i] = vinStable[i];
+    }
+  }
+  if (!changed) return;
+  initialized = true;
+  drawInputStatusScreen();
 }
 
 void loop() {
@@ -1449,6 +1853,19 @@ void loop() {
         turnAnimations[turnAnimIdx].func(s, colorConfig.turn);
         stripArray[s].show();
       }
+    } else if (currentMenuMode == EDIT && cur.valuePointer == &posAnimMenuIdx) {
+      if (posAnimPreviewLastIdx != posAnimMenuIdx)
+        posAnimPreviewRestart(now);
+      const bool filling = (posAnimMenuIdx % 2) == 0;
+      const int  animIdx = posAnimMenuIdx / 2;
+      const unsigned long dur = filling ? posAnimDurationOn(animIdx) : posAnimDurationOff(animIdx);
+      uint8_t p = animProgress255(now - posAnimPreviewStartMs, dur);
+      for (int s = 0; s < 2; s++) {
+        stripArray[s].clear();
+        stripArray[s].setBrightness(neoFromPercent(brightLights));
+        posAnimations[animIdx].func(s, p, colorConfig.lightsOn, filling);
+        stripArray[s].show();
+      }
     } else if (demoModeFlag) {
       renderDemoMode();
       for (int i = 0; i < 2; i++) stripArray[i].show();
@@ -1460,16 +1877,7 @@ void loop() {
   bool l = isTurnActive(rawL, lastLeftPulseTime);
   bool r = isTurnActive(rawR, lastRightPulseTime);
 
-  switch (currentState) {
-    case IDLE:                 updateOLED(flagLightsOn ? F("POZYCYJNE") : F("OFF")); break;
-    case TURN_LEFT:            updateOLED(F("LEWY <<"));    break;
-    case TURN_RIGHT:           updateOLED(F("PRAWY >>"));   break;
-    case HAZARD:               updateOLED(F("AWARIA!"));    break;
-    case BRAKING:              updateOLED(F("STOP"));       break;
-    case DEMO:                 updateOLED(F("TRYB DEMO"));  break;
-    case ANIMATING_LIGHTS_ON:  updateOLED(F("WELCOME...")); break;
-    case ANIMATING_LIGHTS_OFF: updateOLED(F("GOODBYE"));    break;
-  }
+  updateOLEDInputStatus();
 
   if (b && !prevBrakeInput) brakeStartTime = now;
   prevBrakeInput = b;
@@ -1519,23 +1927,25 @@ void loop() {
 
   // --- RENDEROWANIE ---
   if (currentState == ANIMATING_LIGHTS_ON) {
-    float p = constrain((float)(now - animationStartTime) / DURATION_TURN_ON, 0.0, 1.0);
+    unsigned long dur = posAnimDurationOn(posAnimIdx);
+    uint8_t p = animProgress255(now - animationStartTime, dur);
     for (int s = 0; s < 2; s++) {
       stripArray[s].setBrightness(neoFromPercent(brightLights));
       stripArray[s].clear();
-      renderOrganicTurn(s, p, colorConfig.lightsOn, 10.0);
+      posAnimations[posAnimIdx].func(s, p, colorConfig.lightsOn, true);
     }
-    if (p >= 1.0) currentState = IDLE;
+    if ((now - animationStartTime) >= dur) currentState = IDLE;
 
   } else if (currentState == ANIMATING_LIGHTS_OFF) {
-    float p = constrain((float)(now - animationStartTime) / DURATION_TURN_OFF, 0.0, 1.0);
+    unsigned long dur = posAnimDurationOff(posAnimIdx);
+    uint8_t p = animProgress255(now - animationStartTime, dur);
     for (int s = 0; s < 2; s++) {
       stripArray[s].setBrightness(neoFromPercent(brightLights));
       stripArray[s].clear();
-      renderOrganicTurn(s, 1.0 - p, colorConfig.lightsOn, 10.0);
+      posAnimations[posAnimIdx].func(s, p, colorConfig.lightsOn, false);
     }
 
-    if (p >= 1.0) {
+    if ((now - animationStartTime) >= dur) {
       for (int s = 0; s < 2; s++) stripArray[s].clear();
       currentState = IDLE;
     }
