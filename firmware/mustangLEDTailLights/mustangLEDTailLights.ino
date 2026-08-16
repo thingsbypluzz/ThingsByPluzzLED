@@ -117,9 +117,10 @@ struct LampColors {
 LampColors colorConfig = { 0xFF5500, 0xFFFFFF, 0x400000 };
 
 // Kolory DEMO — tylko flash (oszczędność RAM)
-// 0: Diagonal "/" w prawo, 1: Diagonal "\" w lewo, 2: pulsujący pasek, 3: fala kolumnowa, 4: wypełnienie słupkowe
+// 0: Diagonal "/" w prawo, 1: Diagonal "\" w lewo, 2: pulsujący pasek, 3: fala kolumnowa,
+// 4: wypełnienie słupkowe, 5: napis "1965 FORD"
 static const uint32_t demoColors_PGM[] PROGMEM = {
-  0xFFFFFFUL, 0xFFFFFFUL, 0xFF0000UL, 0xFFFFFFUL, 0xFFFFFFUL
+  0xFFFFFFUL, 0xFFFFFFUL, 0xFF0000UL, 0xFFFFFFUL, 0xFFFFFFUL, 0xFFFFFFUL
 };
 
 // =========================================================================
@@ -1173,13 +1174,36 @@ void renderColumnWipe(int sIdx, uint32_t color) {
 static const unsigned long DEMO_ANIM_MS   = 20000;
 static const unsigned long DEMO_FADE_MS  = 5000;
 static const unsigned long DEMO_CYCLE_MS = DEMO_ANIM_MS + DEMO_FADE_MS;
-static const int DEMO_SCENE_COUNT = 5;
+static const int DEMO_SCENE_COUNT = 6;
 
 // --- Sceny 0/1: "Diagonal Stripes" ("/" w prawo, "\" w lewo — osobne sceny, każda ma pełen czas DEMO_CYCLE_MS) ---
 static const int STRIPE_W      = 3;   // szerokość paska (px)
 static const int STRIPE_GAP_W  = 4;   // odstęp między paskami (px)
 static const int STRIPE_PERIOD = STRIPE_W + STRIPE_GAP_W;  // 7
 static const unsigned long STRIPE_FLOW_MS_PER_PX = 140;  // prędkość przepływu: 1 px / 140 ms
+
+// --- Scena 5: napis "1965 FORD" — własny bitmap 5x8 (bez bibliotek/czcionek), tylko znaki użyte w tekście.
+// Kolumny bitmapy (bit0=wiersz 0/góra .. bit7=wiersz 7/dół), sklejone ze znaków z 1px odstępem; spacja = 3 puste kolumny.
+static const uint8_t TEXT_BITMAP_PGM[] PROGMEM = {
+  0x84, 0x82, 0xFF, 0x80, 0x80,                          // '1'
+  0x00,
+  0x0E, 0x91, 0x91, 0xD1, 0x3E,                          // '9'
+  0x00,
+  0x7C, 0x8A, 0x89, 0x89, 0x70,                          // '6'
+  0x00,
+  0x4F, 0x89, 0x89, 0x89, 0x71,                          // '5'
+  0x00, 0x00, 0x00,                                      // ' '
+  0x00,
+  0xFF, 0x09, 0x09, 0x09, 0x01,                          // 'F'
+  0x00,
+  0x7E, 0x81, 0x81, 0x81, 0x7E,                          // 'O'
+  0x00,
+  0xFF, 0x11, 0x31, 0x51, 0x8E,                          // 'R'
+  0x00,
+  0xFF, 0x81, 0x81, 0x81, 0x7E,                          // 'D'
+};
+static const int TEXT_BITMAP_W = sizeof(TEXT_BITMAP_PGM);  // 51 kolumn
+static const unsigned long TEXT_SCROLL_MS_PER_PX = 120;    // prędkość przewijania: 1 px / 120 ms
 
 static uint8_t         demoSceneIdx   = 0;
 static unsigned long   demoAnchorMs   = 0;
@@ -1298,7 +1322,7 @@ void renderDemoMode() {
           }
       }
 
-    } else {
+    } else if (renderScene == 4) {
       const int globalSpan = TURN_COLS * 2 - 1;
       uint8_t phase = (uint8_t)((cur * 256UL) / 6283UL);
       int waveCenter = globalSpan / 2 + ((int)sinLutSigned(phase) * globalSpan / 254);
@@ -1311,6 +1335,22 @@ void renderDemoMode() {
         for (int h = 0; h <= headH; h++)
           stripArray[s].setPixelColor(getMappedPixel(s, col, (TURN_ROWS - 1) - h),
                                       turnLedColor(rM, gM, bM, floorInt));
+      }
+
+    } else {
+      // Scena 5: napis "1965 FORD" (własny bitmap 5x7, bez bibliotek/czcionek) scrolluje z prawej do lewej
+      int scrollRange = (TURN_COLS * 2) + TEXT_BITMAP_W + 1;
+      int scrollX = (TURN_COLS * 2) - (int)((cur / TEXT_SCROLL_MS_PER_PX) % scrollRange);
+      for (int col = 0; col < TURN_COLS; col++) {
+        int globalCol = (s == STRIP_TURN_LEFT) ? (TURN_COLS - 1 - col) : (TURN_COLS + col);
+        int tcol = globalCol - scrollX;
+        if (tcol < 0 || tcol >= TEXT_BITMAP_W) continue;
+        uint8_t colBits = pgm_read_byte(&TEXT_BITMAP_PGM[tcol]);
+        for (int row = 0; row < TURN_ROWS; row++) {
+          if (!(colBits & (1 << row))) continue;
+          uint8_t heat255 = mul255(255, masterFade);
+          stripArray[s].setPixelColor(getMappedPixel(s, col, row), turnLedColor(rM, gM, bM, heat255));
+        }
       }
     }
   }
