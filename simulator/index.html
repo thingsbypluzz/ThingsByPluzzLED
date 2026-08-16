@@ -1,0 +1,369 @@
+<!DOCTYPE html>
+<html lang="pl">
+<head>
+<meta charset="UTF-8">
+<title>Mustang LED — Firmware Simulator</title>
+<style>
+  :root { color-scheme: dark; }
+  body {
+    background: #0b0b0d;
+    color: #ddd;
+    font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+    margin: 0;
+    padding: 24px;
+  }
+  h1 { font-size: 18px; font-weight: 600; margin: 0 0 4px; }
+  .sub { color: #888; font-size: 12px; margin-bottom: 20px; }
+  #wsStatus { font-weight: 600; }
+  #wsStatus.connected { color: #4caf50; }
+  #wsStatus.disconnected { color: #e05555; }
+
+  .panels {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 20px;
+    align-items: flex-start;
+  }
+  .panel {
+    background: #141416;
+    border: 1px solid #262629;
+    border-radius: 10px;
+    padding: 16px;
+  }
+  .panel h2 {
+    font-size: 12px;
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+    color: #999;
+    margin: 0 0 12px;
+  }
+
+  /* ---- OLED panel (ported from visualiser/menu_simulator.html) ---- */
+  .oled-bezel {
+    background: #1a1a1c;
+    border: 2px solid #333;
+    border-radius: 6px;
+    padding: 14px 12px;
+    display: inline-block;
+  }
+  .oled-screen {
+    width: 252px;
+    height: 64px;
+    background: #030406;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+    background-image: repeating-linear-gradient(
+      0deg, transparent, transparent 15px,
+      rgba(0,0,0,.15) 15px, rgba(0,0,0,.15) 16px
+    );
+  }
+  .oled-row {
+    flex: 0 0 16px;
+    line-height: 16px;
+    font-family: 'Courier New', Courier, monospace;
+    font-size: 12.5px;
+    font-weight: bold;
+    color: #c8dcff;
+    white-space: pre;
+    letter-spacing: 0.5px;
+    text-shadow: 0 0 6px rgba(150,180,255,.8), 0 0 12px rgba(100,140,255,.4);
+  }
+  .enc-row { display: flex; gap: 8px; margin-top: 14px; }
+
+  /* ---- shared button styling ---- */
+  button.btn {
+    background: #1f1f23;
+    border: 1px solid #333;
+    color: #ccc;
+    border-radius: 6px;
+    padding: 8px 14px;
+    font-size: 13px;
+    cursor: pointer;
+  }
+  button.btn:hover { background: #2a2a2f; }
+  button.btn.on { background: #3a6b3a; border-color: #4caf50; color: #fff; }
+
+  /* ---- car inputs panel ---- */
+  .inputs-grid { display: flex; flex-direction: column; gap: 8px; }
+
+  /* ---- LED visualizer panel (ported from visualiser/animation_preview.html) ---- */
+  .lamps { display: flex; gap: 16px; }
+  canvas { background: #080808; border-radius: 4px; }
+  .lamp-label { text-align: center; font-size: 11px; color: #888; margin-top: 6px; }
+</style>
+</head>
+<body>
+
+<h1>Mustang LED — Firmware Simulator</h1>
+<div class="sub">
+  Uruchamia prawdziwy skompilowany firmware (EpoxyDuino) —
+  <span id="wsStatus" class="disconnected">rozłączony</span>
+</div>
+
+<div class="panels">
+
+  <div class="panel" id="panelOled">
+    <h2>OLED menu</h2>
+    <div class="oled-bezel">
+      <div class="oled-screen">
+        <div class="oled-row" id="row0"></div>
+        <div class="oled-row" id="row1"></div>
+        <div class="oled-row" id="row2"></div>
+        <div class="oled-row" id="row3"></div>
+      </div>
+    </div>
+    <div class="enc-row">
+      <button class="btn" id="encCcw">◄ CCW</button>
+      <button class="btn" id="encClick">● CLICK</button>
+      <button class="btn" id="encCw">CW ►</button>
+    </div>
+  </div>
+
+  <div class="panel" id="panelInputs">
+    <h2>Wejścia z auta (PC847)</h2>
+    <div class="inputs-grid">
+      <button class="btn" id="btnLights">LIGHTS_ON</button>
+      <button class="btn" id="btnStop">STOP</button>
+      <button class="btn" id="btnLeft">◄ LEFT_TURN</button>
+      <button class="btn" id="btnRight">RIGHT_TURN ►</button>
+    </div>
+  </div>
+
+  <div class="panel" id="panelLeds">
+    <h2>Lampy LED</h2>
+    <div class="lamps">
+      <div>
+        <canvas id="cvLeft"></canvas>
+        <div class="lamp-label">LEWA</div>
+      </div>
+      <div>
+        <canvas id="cvRight"></canvas>
+        <div class="lamp-label">PRAWA</div>
+      </div>
+    </div>
+  </div>
+
+</div>
+
+<script src="faulty_leds.js"></script>
+<script>
+// =========================================================================
+// PIXEL MAPPING + CANVAS DRAWING
+// ported near-verbatim from visualiser/animation_preview.html so the
+// physical mapping/rendering stays identical between the two tools -
+// PLUS the faulty-LED remap (remapStripIndex() in firmware), which
+// visualiser/ doesn't need (it never talks to real hardware buffer
+// indices) but the simulator does: firmware writes pixels into REAL,
+// remapped physical strip positions, and the buffer we receive over the
+// WebSocket is in that same remapped order - so drawing has to undo the
+// same shift or pixels land in the wrong grid cell from the faulty LED
+// onward, not just at the faulty LED itself.
+// =========================================================================
+const TURN_COLS       = 16;
+const TURN_ROWS       = 8;
+const TURN_BLOCK_COLS = 8;
+const LEDS_PER_BLOCK  = 64;
+const NUMPIXELS       = 128;
+const STRIP_RIGHT     = 0;
+const STRIP_LEFT      = 1;
+const MAPPED_PIXEL_NONE = NUMPIXELS;  // out-of-range sentinel, mirrors firmware
+
+const LED_SIZE = 26;
+const LED_GAP  = 3;
+const CW = TURN_COLS * (LED_SIZE + LED_GAP) + LED_GAP;
+const CH = TURN_ROWS * (LED_SIZE + LED_GAP) + LED_GAP;
+
+// Port of remapStripIndex() in firmware - shifts every "ideal" index past a
+// faulty LED down by one (absorbing the gap) and returns MAPPED_PIXEL_NONE
+// for the faulty LED's own ideal slot (no physical LED there to draw).
+function remapStripIndex(stripIdx, ideal) {
+  const table = (stripIdx === STRIP_RIGHT) ? FAULTY_LED_RIGHT : FAULTY_LED_LEFT;
+  let shift = 0;
+  for (const fault of table) {
+    if (ideal === fault) return MAPPED_PIXEL_NONE;
+    if (ideal > fault) shift++;
+  }
+  return ideal - shift;
+}
+
+function getMappedPixel(stripIdx, col, row) {
+  if (stripIdx === STRIP_LEFT) col = TURN_COLS - 1 - col;
+  const ideal = Math.floor(col / TURN_BLOCK_COLS) * LEDS_PER_BLOCK
+       + row * TURN_BLOCK_COLS
+       + (col % TURN_BLOCK_COLS);
+  return remapStripIndex(stripIdx, ideal);
+}
+
+function displayGamma(v) {
+  return v > 0 ? Math.min(255, Math.round(Math.pow(v / 255, 0.45) * 255)) : 0;
+}
+
+const bufRight = new Uint8Array(NUMPIXELS * 3);
+const bufLeft  = new Uint8Array(NUMPIXELS * 3);
+const bufs     = [bufRight, bufLeft];
+
+const cvRight = document.getElementById('cvRight');
+const cvLeft  = document.getElementById('cvLeft');
+cvRight.width = cvLeft.width = CW;
+cvRight.height = cvLeft.height = CH;
+
+function drawLamp(cv, buf, stripIdx) {
+  const ctx = cv.getContext('2d');
+  ctx.fillStyle = '#080808';
+  ctx.fillRect(0, 0, CW, CH);
+
+  for (let c = 0; c < TURN_COLS; c++) {
+    for (let r = 0; r < TURN_ROWS; r++) {
+      const pixIdx = getMappedPixel(stripIdx, c, r);
+      // pixIdx === MAPPED_PIXEL_NONE means this grid cell's "ideal" LED is
+      // the physically faulty one - there's genuinely no LED there on the
+      // real lamp (setPixelColor() never writes it), so it always stays
+      // dark, same as on the real hardware.
+      const i   = pixIdx * 3;
+      const red = pixIdx < NUMPIXELS ? displayGamma(buf[i])   : 0;
+      const grn = pixIdx < NUMPIXELS ? displayGamma(buf[i+1]) : 0;
+      const blu = pixIdx < NUMPIXELS ? displayGamma(buf[i+2]) : 0;
+      const x   = LED_GAP + (stripIdx === STRIP_LEFT ? (TURN_COLS-1-c) : c) * (LED_SIZE + LED_GAP);
+      const y   = LED_GAP + r * (LED_SIZE + LED_GAP);
+      const cx  = x + LED_SIZE / 2;
+      const cy  = y + LED_SIZE / 2;
+      const rad = LED_SIZE / 2;
+      const maxCh = Math.max(red, grn, blu);
+
+      if (maxCh > 2) {
+        const glow = ctx.createRadialGradient(cx, cy, 0, cx, cy, rad * 2.2);
+        glow.addColorStop(0, `rgba(${red},${grn},${blu},0.3)`);
+        glow.addColorStop(1, 'rgba(0,0,0,0)');
+        ctx.fillStyle = glow;
+        ctx.fillRect(cx - rad*2.5, cy - rad*2.5, rad*5, rad*5);
+      }
+
+      ctx.beginPath();
+      ctx.arc(cx, cy, rad * 0.82, 0, Math.PI * 2);
+      if (maxCh > 0) {
+        const g = ctx.createRadialGradient(cx - rad*0.25, cy - rad*0.25, 0, cx, cy, rad);
+        const hi = v => Math.min(255, v + 55);
+        g.addColorStop(0, `rgb(${hi(red)},${hi(grn)},${hi(blu)})`);
+        g.addColorStop(1, `rgb(${red},${grn},${blu})`);
+        ctx.fillStyle = g;
+      } else {
+        ctx.fillStyle = '#171717';
+      }
+      ctx.fill();
+    }
+  }
+}
+
+drawLamp(cvRight, bufRight, STRIP_RIGHT);
+drawLamp(cvLeft, bufLeft, STRIP_LEFT);
+
+// =========================================================================
+// OLED panel (ported from visualiser/menu_simulator.html's setRow() model)
+// =========================================================================
+const COLS = 21;
+const rowEls = [0,1,2,3].map(i => document.getElementById('row' + i));
+
+function setRow(r, text) {
+  if (text == null) text = '';
+  while (text.length < COLS) text += ' ';
+  rowEls[r].textContent = text.slice(0, COLS);
+}
+
+// =========================================================================
+// WEBSOCKET CLIENT
+// =========================================================================
+const wsStatusEl = document.getElementById('wsStatus');
+let ws = null;
+
+function connect() {
+  ws = new WebSocket('ws://localhost:8787');
+
+  ws.onopen = () => {
+    wsStatusEl.textContent = 'połączony';
+    wsStatusEl.className = 'connected';
+  };
+  ws.onclose = () => {
+    wsStatusEl.textContent = 'rozłączony — próbuję ponownie...';
+    wsStatusEl.className = 'disconnected';
+    setTimeout(connect, 1000);
+  };
+  ws.onerror = () => ws.close();
+
+  ws.onmessage = (ev) => {
+    const msg = JSON.parse(ev.data);
+    if (msg.type === 'frame') {
+      bufs[msg.strip].set(msg.pixels);
+      drawLamp(msg.strip === STRIP_RIGHT ? cvRight : cvLeft, bufs[msg.strip], msg.strip);
+    } else if (msg.type === 'oled') {
+      msg.rows.forEach((r, i) => setRow(i, r));
+    } else if (msg.type === 'hello') {
+      console.log('[sim] connected to firmware v' + msg.fwVersion, msg.pins);
+    }
+  };
+}
+
+function send(obj) {
+  if (ws && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(obj));
+}
+
+function sendInput(pin, value) {
+  send({ type: 'input', pin, value });
+}
+
+connect();
+
+// =========================================================================
+// CAR INPUTS PANEL
+// =========================================================================
+function setupToggle(btnEl, pinName) {
+  let on = false;
+  btnEl.addEventListener('click', () => {
+    on = !on;
+    btnEl.classList.toggle('on', on);
+    sendInput(pinName, on);
+  });
+}
+
+// Turn signals: raw ~500ms flasher pulse, same pattern as
+// visualiser/animation_preview.html's setupTurn() - the sustain logic
+// (isTurnActive()/turnTimeout) runs for real in the firmware now, so we
+// just emit the raw square wave the car's flasher relay would produce.
+function setupTurn(btnEl, pinName) {
+  let on = false, sig = false, timer = null;
+  btnEl.addEventListener('click', () => {
+    on = !on;
+    btnEl.classList.toggle('on', on);
+    if (on) {
+      sig = true;
+      sendInput(pinName, true);
+      timer = setInterval(() => {
+        sig = !sig;
+        sendInput(pinName, sig);
+      }, 500);
+    } else {
+      sig = false;
+      sendInput(pinName, false);
+      clearInterval(timer);
+      timer = null;
+    }
+  });
+}
+
+setupToggle(document.getElementById('btnLights'), 'LIGHTS_ON');
+setupToggle(document.getElementById('btnStop'), 'STOP');
+setupTurn(document.getElementById('btnLeft'), 'LEFT_TURN');
+setupTurn(document.getElementById('btnRight'), 'RIGHT_TURN');
+
+// =========================================================================
+// ENCODER CONTROLS
+// =========================================================================
+document.getElementById('encCw').addEventListener('click', () => send({ type: 'encoder', event: 'cw' }));
+document.getElementById('encCcw').addEventListener('click', () => send({ type: 'encoder', event: 'ccw' }));
+document.getElementById('encClick').addEventListener('click', () => {
+  send({ type: 'encoder', event: 'click' });
+  setTimeout(() => send({ type: 'encoder', event: 'release' }), 80);
+});
+</script>
+</body>
+</html>

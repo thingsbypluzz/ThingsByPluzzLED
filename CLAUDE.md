@@ -76,6 +76,54 @@ Jeśli projekt urośnie, migracja jest prosta.
 
 ---
 
+## `simulator/` — natywny symulator prawdziwego firmware
+
+### Czym to jest i czym różni się od `visualiser/`
+
+`visualiser/animation_preview.html` i `visualiser/menu_simulator.html` to ręcznie napisane porty JS logiki firmware (animacje LED, menu OLED) — zero współdzielonego kodu między nimi, każda zmiana w `firmware/*.ino` wymaga ręcznego przepisania jej w JS w obu miejscach.
+
+`simulator/` eliminuje to ręczne portowanie: kompiluje i uruchamia **prawdziwy, niezmodyfikowany kod `firmware/mustangLEDTailLights/*.ino`/`*.h` natywnie na PC** (przez [EpoxyDuino](https://github.com/bxparks/EpoxyDuino)), mockując tylko warstwę sprzętową (NeoPixel, OLED, EEPROM, GPIO/przerwania). Ma 3 panele: OLED menu, wejścia z auta (LIGHTS/STOP/LEFT/RIGHT + enkoder), wizualizator LED lewej/prawej lampy — połączone z natywnym procesem przez lokalny WebSocket (`ws://localhost:8787`).
+
+**Kluczowa zasada:** mocki w `simulator/mock_libraries/` aktualizuje się tylko wtedy, gdy zmienia się *powierzchnia API* używanych bibliotek Arduino (np. firmware zaczyna wołać nową metodę `Adafruit_NeoPixel`) — **nie** przy zwykłej zmianie logiki animacji/menu w firmware, bo ta logika i tak jest uruchamiana jako prawdziwy, świeżo skompilowany kod. To jest cały sens istnienia tego narzędzia w kontraście do `visualiser/`.
+
+`firmware/` pozostaje całkowicie nietknięte — brak jakiegokolwiek pliku budowania w środku. `simulator/Makefile` sięga do niego przez `VPATH` z zewnątrz.
+
+### Toolchain (pierwszy raz w tym repo)
+
+To jedyne miejsce w repo wymagające lokalnego kompilatora C/C++ (`gcc`/`g++`/`make`) — reszta projektu (`visualiser/`) świadomie zostaje przy zero-build-step przeglądarkowym JS. Wymóg toolchaina jest ograniczony wyłącznie do `simulator/`.
+
+Jednorazowy setup:
+```bash
+sudo apt install build-essential   # gcc, g++, make
+git clone --branch v1.6.0 https://github.com/bxparks/EpoxyDuino.git EpoxyDuino
+```
+**Ważne:** EpoxyDuino musi być sklonowane jako SIBLING `simulator/` (czyli bezpośrednio w katalogu repo, obok `simulator/`), nie zagnieżdżone w środku — `EpoxyDuino.mk` rekurencyjnie zbiera pliki źródłowe do 3 poziomów w głąb katalogu builda, więc zagnieżdżenie powoduje podwójną kompilację jego własnych plików core i błąd linkera "multiple definition". Repo root ma `.gitignore` z wpisem `/EpoxyDuino/`.
+
+### Uruchamianie
+
+```bash
+cd simulator
+make          # kompiluje prawdziwy .ino (przez VPATH) niezmieniony
+make run      # startuje proces (WebSocket server + pętla firmware)
+# otwórz simulator/index.html w przeglądarce
+```
+
+### Architektura
+
+- `simulator/mock_libraries/` — zamienniki bibliotek sprzętowych: `Adafruit_NeoPixel` (bufor pikseli per strip), `SSD1306Ascii`/`SSD1306AsciiWire` (siatka tekstowa 4×21, firmware używa tylko API tekstowego, nigdy pixel-level), `EEPROM` (2-liniowy shim na gotową plikową implementację EpoxyDuino `EpoxyEepromAvr`), `AvrCoreShim` (redirect `avr/pgmspace.h` → wersja EpoxyDuino + no-op `avr/wdt.h`), `EpoxyMockInterrupt` (implementacja `attachInterrupt`/`digitalPinToInterrupt`, których EpoxyDuino nie dostarcza — potrzebne dla enkodera menu).
+- `simulator/bridge/` — nasz kod: `websocket.cpp` (minimalny serwer WS, single-client, RFC 6455 — bez TLS/kompresji, wystarczające dla lokalnego dev-tool), `sha1.cpp` (do handshake'u WS), `transport.cpp` (buduje JSON, dispatch wiadomości przychodzących na `mockSetPin()`).
+- **Wątkowość:** sieć działa na osobnym wątku, ale cały dostęp do stanu pinów (`mockSetPin()`/wywołania ISR) dzieje się wyłącznie na wątku głównym firmware, przez heartbeat wpięty w `wdt_reset()` (jedyne miejsce wykonywane bezwarunkowo co każdą iterację `loop()`). Wątek sieciowy tylko wrzuca wiadomości do kolejki. To świadome ograniczenie — nie "upraszczać" przez wołanie `mockSetPin()` bezpośrednio z wątku sieciowego.
+- **Global-init pułapka:** stan serwera WS (`inboundQueue`/`outboundQueue`/`mutex`) musi żyć jako function-local static (Meyers singleton), nie zwykły globalny obiekt namespace-scope — firmware's globalny `oled` (`SSD1306AsciiWire`) woła `clear()`→`sendText()` z **własnego konstruktora w czasie static-init**, a kolejność inicjalizacji globalnych obiektów między różnymi plikami `.cpp` jest w C++ nieokreślona. Zwykły `std::mutex`/`std::deque` jako namespace-scope global segfaultuje, jeśli `oled` zainicjalizuje się pierwszy.
+- Enkoder: kierunek CW/CCW zweryfikowany empirycznie (wysyłanie sekwencji zmian pinów CLK/DT do prawdziwego, skompilowanego `readEncoder()` i obserwacja kursora menu na OLED) — `cw` przesuwa menu w dół, `ccw` w górę, konsekwentnie.
+- **Mapowanie pikseli w przeglądarce musi uwzględniać `remapStripIndex()`:** firmware pisze piksele w NeoPixel pod już-przesuniętymi indeksami fizycznymi (kompensacja wadliwych diod, patrz `remapStripIndex()`/`FAULTY_LED_*_PGM` w `mustangLEDTailLights.ino` ok. linii 585-621) — bufor, który dostajemy przez WebSocket, jest w tym przesuniętym porządku. `simulator/index.html`'s `getMappedPixel()` musi więc robić ten sam remap (nie tylko "idealną" formułę col/row→indeks jak w `visualiser/`), inaczej wszystko od wadliwej diody wzwyż wyświetla się przesunięte o jedno miejsce. Tabela wadliwych diod żyje w osobnym pliku `simulator/faulty_leds.js` (celowo, żeby użytkownik edytował usterki w jednym, łatwo namierzalnym miejscu) — **synchronizuj ręcznie z `FAULTY_LED_RIGHT_PGM`/`FAULTY_LED_LEFT_PGM` w firmware**, to jedyny punkt ręcznej duplikacji w całym `simulator/` (świadomy wyjątek od zasady "zero ręcznego portowania" — tabela to 1-2 liczby, zmienia się rzadko, inny kaliber niż logika animacji).
+- Kolejność lamp w UI: `visualiser/`'s konwencja to widok z zewnątrz auta — LEWA lampa po lewej stronie ekranu, PRAWA po prawej (`<div id="cvLeft">` przed `<div id="cvRight">` w DOM).
+
+### Protokół WebSocket
+
+JSON, ramki tekstowe. Wychodzące: `{"type":"hello",...}` (raz po połączeniu), `{"type":"frame","strip":0|1,"pixels":[r,g,b,...]}` (z `NeoPixel.show()`, throttlowane ~60Hz), `{"type":"oled","rows":[...]}` (4×21 znaków, z każdą zmianą bufora OLED). Przychodzące: `{"type":"input","pin":"LIGHTS_ON"|"STOP"|"LEFT_TURN"|"RIGHT_TURN","value":bool}`, `{"type":"encoder","event":"cw"|"ccw"|"click"|"release"}`.
+
+---
+
 ## Kluczowe struktury danych z firmware (referencja)
 
 ### Wersja firmware: v8.3 (mustangLEDTailLights.ino)
@@ -195,6 +243,7 @@ Od v8.0 firmware nie liczy już jasności/"heat" animacji we `float` — wszystk
 ```
 ThingsByPluzzLED/          ← publiczne repo na GitHubie
 ├── CLAUDE.md
+├── CHANGELOG.md             ← historia zmian firmware i wizualizatora
 ├── firmware/
 │   └── mustangLEDTailLights/     ← nazwa folderu = nazwa .ino (wymóg Arduino IDE)
 │       ├── mustangLEDTailLights.ino  ← firmware v8.3
@@ -266,6 +315,10 @@ neoFromPercent(pct), scaleRgb(color,bright)
 - Nie blokować głównego wątku renderowania
 - Parametry animacji przekazywać przez obiekt `p` (nie hardkodować) — to pozwala na suwaki bez recompile
 
+### Changelog
+Historia zmian firmware i wizualizatora jest w osobnym pliku **`CHANGELOG.md`** (root repo), nie tutaj.
+Przy każdej aktualizacji wersji firmware lub istotnej zmianie w wizualizatorze dopisz wpis do `CHANGELOG.md`.
+
 ---
 
 ## Pliki projektu na Google Drive
@@ -288,7 +341,13 @@ ThingsByPluzzLED/
 │       └── mustang_lut.h             ← LUT sinusa + fixed-point helpery (v8.0+)
 ├── visualiser/
 │   └── animation_preview.html    ← wizualizator (gotowy, single-file)
-└── CLAUDE.md
+├── simulator/                     ← natywny symulator prawdziwego firmware (EpoxyDuino + WebSocket + UI)
+│   ├── Makefile
+│   ├── mock_libraries/            ← zamienniki NeoPixel/OLED/EEPROM/GPIO
+│   ├── bridge/                    ← WebSocket server + JSON protokół
+│   └── index.html                 ← UI: panel OLED, wejść z auta, wizualizator LED
+├── CLAUDE.md
+└── CHANGELOG.md                  ← historia zmian firmware i wizualizatora
 ```
 
 Przy zmianach w wizualizatorze czytaj firmware jako źródło prawdy — szczególnie funkcje animacji i `getMappedPixel`.
