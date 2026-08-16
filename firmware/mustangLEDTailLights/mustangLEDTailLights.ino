@@ -117,8 +117,9 @@ struct LampColors {
 LampColors colorConfig = { 0xFF5500, 0xFFFFFF, 0x400000 };
 
 // Kolory DEMO — tylko flash (oszczędność RAM)
+// 0: Diagonal "/" w prawo, 1: Diagonal "\" w lewo, 2: pulsujący pasek, 3: fala kolumnowa, 4: wypełnienie słupkowe
 static const uint32_t demoColors_PGM[] PROGMEM = {
-  0xFFFFFFUL, 0xFF0000UL, 0xFFFFFFUL, 0xFFFFFFUL
+  0xFFFFFFUL, 0xFFFFFFUL, 0xFF0000UL, 0xFFFFFFUL, 0xFFFFFFUL
 };
 
 // =========================================================================
@@ -1172,6 +1173,13 @@ void renderColumnWipe(int sIdx, uint32_t color) {
 static const unsigned long DEMO_ANIM_MS   = 20000;
 static const unsigned long DEMO_FADE_MS  = 5000;
 static const unsigned long DEMO_CYCLE_MS = DEMO_ANIM_MS + DEMO_FADE_MS;
+static const int DEMO_SCENE_COUNT = 5;
+
+// --- Sceny 0/1: "Diagonal Stripes" ("/" w prawo, "\" w lewo — osobne sceny, każda ma pełen czas DEMO_CYCLE_MS) ---
+static const int STRIPE_W      = 3;   // szerokość paska (px)
+static const int STRIPE_GAP_W  = 4;   // odstęp między paskami (px)
+static const int STRIPE_PERIOD = STRIPE_W + STRIPE_GAP_W;  // 7
+static const unsigned long STRIPE_FLOW_MS_PER_PX = 140;  // prędkość przepływu: 1 px / 140 ms
 
 static uint8_t         demoSceneIdx   = 0;
 static unsigned long   demoAnchorMs   = 0;
@@ -1187,7 +1195,7 @@ static void demoSubmenuEnter() {
 
 void demoForceNextImmediate() {
   diagTestActive   = false;
-  demoSceneIdx   = (uint8_t)((demoSceneIdx + 1) % 4);
+  demoSceneIdx   = (uint8_t)((demoSceneIdx + 1) % DEMO_SCENE_COUNT);
   demoAnchorMs   = millis();
   demoAutoCycles   = 0;
 }
@@ -1198,7 +1206,7 @@ void renderDemoMode() {
   uint32_t fullC = (uint32_t)(elapsed / DEMO_CYCLE_MS);
   if (fullC > demoAutoCycles) {
     uint32_t d = fullC - demoAutoCycles;
-    demoSceneIdx = (uint8_t)((demoSceneIdx + d) % 4);
+    demoSceneIdx = (uint8_t)((demoSceneIdx + d) % DEMO_SCENE_COUNT);
     demoAutoCycles = fullC;
   }
   unsigned long cycleProgress = elapsed % DEMO_CYCLE_MS;
@@ -1211,7 +1219,7 @@ void renderDemoMode() {
   if (cycleProgress > DEMO_ANIM_MS) {
     unsigned long trans = cycleProgress - DEMO_ANIM_MS;
     if (trans >= 2750)
-      renderScene = (uint8_t)((demoSceneIdx + 1) % 4);
+      renderScene = (uint8_t)((demoSceneIdx + 1) % DEMO_SCENE_COUNT);
     if (trans < 2250)
       masterFade = (uint8_t)(255U - (trans * 255UL / 2250UL));
     else if (trans < 2750)
@@ -1228,27 +1236,51 @@ void renderDemoMode() {
     stripArray[s].clear();
 
     if (renderScene == 0) {
-      uint8_t speedPhase = (uint8_t)((cur * 512UL) / 6283UL);
-      for (int i = 0; i < NUMPIXELS_TURN; i++) {
-        int p = remapStripIndex(s, i);
-        if (p >= NUMPIXELS_TURN) continue;
-        uint8_t phase = speedPhase + (uint8_t)((unsigned)i * 1563U >> 8);
-        uint8_t b = mul255(sinLut256(phase), masterFade);
-        stripArray[s].setPixelColor(p, turnLedColor(rM, gM, bM, b));
+      // Deseń "/" płynie w prawo — pełen czas trwania sceny (DEMO_ANIM_MS + crossfade)
+      int shift = (int)((cur / STRIPE_FLOW_MS_PER_PX) % STRIPE_PERIOD);
+      for (int col = 0; col < TURN_COLS; col++) {
+        for (int row = 0; row < TURN_ROWS; row++) {
+          int globalCol = (s == STRIP_TURN_LEFT) ? (TURN_COLS - 1 - col) : (TURN_COLS + col);
+          int raw = (globalCol + row) - shift;
+          if (raw < 0) raw += STRIPE_PERIOD;
+          int d = raw % STRIPE_PERIOD;
+          if (d < STRIPE_W) {
+            uint8_t heat255 = mul255(255, masterFade);
+            stripArray[s].setPixelColor(getMappedPixel(s, col, row), turnLedColor(rM, gM, bM, heat255));
+          }
+        }
       }
 
     } else if (renderScene == 1) {
-      uint8_t phase = (uint8_t)((cur * 256UL) / 4189UL);
-      int pulse = TURN_CENTER_Y + ((int)sinLutSigned(phase) * TURN_CENTER_Y / 127);
+      // Deseń "\" płynie w lewo — pełen czas trwania sceny (DEMO_ANIM_MS + crossfade)
+      int shift = (int)((cur / STRIPE_FLOW_MS_PER_PX) % STRIPE_PERIOD);
+      for (int col = 0; col < TURN_COLS; col++) {
+        for (int row = 0; row < TURN_ROWS; row++) {
+          int globalCol = (s == STRIP_TURN_LEFT) ? (TURN_COLS - 1 - col) : (TURN_COLS + col);
+          int raw = (globalCol - row) + shift;
+          raw %= STRIPE_PERIOD;
+          if (raw < 0) raw += STRIPE_PERIOD;
+          if (raw < STRIPE_W) {
+            uint8_t heat255 = mul255(255, masterFade);
+            stripArray[s].setPixelColor(getMappedPixel(s, col, row), turnLedColor(rM, gM, bM, heat255));
+          }
+        }
+      }
+
+    } else if (renderScene == 2) {
+      uint8_t phase = (uint8_t)((cur * 256UL) / 2200UL);  // ~1.9x szybciej niż poprzednio (było 4189)
+      // Jednostki pół-wiersza (0..14), żeby czoło fali sięgało dokładnie wiersza 0 i TURN_ROWS-1
+      // (TURN_CENTER_Y=3 to zaokrąglony środek 3.5 — w pełnych wierszach fala nie dotykała dołu).
+      int pulse2 = (TURN_ROWS - 1) + ((int)sinLutSigned(phase) * (TURN_ROWS - 1) / 127);
       for (int col = 0; col < TURN_COLS; col++)
         for (int row = 0; row < TURN_ROWS; row++) {
-          int h = 255 - iabs(row - pulse) * 102;  // ×0.4 ×255
+          int h = 255 - iabs(row * 2 - pulse2) * 51;  // szerokość czoła jak poprzednio (×102 na pełny wiersz)
           uint8_t heat255 = (h <= 0) ? 0 : (uint8_t)min(255, h);
           heat255 = mul255(heat255, masterFade);
           stripArray[s].setPixelColor(getMappedPixel(s, col, row), turnLedColor(rM, gM, bM, heat255));
         }
 
-    } else if (renderScene == 2) {
+    } else if (renderScene == 3) {
       const int globalSpan = TURN_COLS * 2 - 1;
       uint8_t phase = (uint8_t)((cur * 256UL) / 6283UL);
       int waveCenter = globalSpan / 2 + ((int)sinLutSigned(phase) * globalSpan / 254);
